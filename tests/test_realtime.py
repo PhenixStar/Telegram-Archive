@@ -503,6 +503,66 @@ class TestRealtimeNotifierHttp:
         headers = call_kwargs.kwargs.get("headers") or call_kwargs[1].get("headers", {})
         assert headers.get("Authorization") == "Bearer my-secret"
 
+    async def test_notify_http_delivers_payload_with_datetimes(self):
+        """A payload carrying a datetime reaches the endpoint as JSON (plain json= raised on it)."""
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+
+        received = []
+
+        async def push(request):
+            received.append((request.content_type, await request.json()))
+            return web.json_response({"ok": True})
+
+        app = web.Application()
+        app.router.add_post("/internal/push", push)
+        server = TestServer(app, host="127.0.0.1")
+        await server.start_server()
+        try:
+            notifier = RealtimeNotifier()
+            notifier._http_endpoint = str(server.make_url("/internal/push"))
+            sent_at = datetime(2026, 10, 26, 18, 28, 28)
+            with patch.dict(os.environ, {}, clear=True):
+                await notifier._notify_http({"type": "new_message", "data": {"message": {"date": sent_at}}})
+        finally:
+            await server.close()
+
+        assert received == [
+            ("application/json", {"type": "new_message", "data": {"message": {"date": "2026-10-26T18:28:28"}}})
+        ]
+
+    async def test_notify_http_httpx_fallback_sends_serialized_body(self):
+        """The httpx fallback posts the same pre-serialized body, not json=."""
+        notifier = RealtimeNotifier()
+        notifier._http_endpoint = "http://localhost:8080/internal/push"
+
+        mock_httpx_client = AsyncMock()
+        mock_httpx_client.__aenter__ = AsyncMock(return_value=mock_httpx_client)
+        mock_httpx_client.__aexit__ = AsyncMock(return_value=False)
+        mock_httpx = MagicMock()
+        mock_httpx.AsyncClient.return_value = mock_httpx_client
+
+        import builtins
+
+        real_import = builtins.__import__
+
+        def mock_import(name, *args, **kwargs):
+            if name == "aiohttp":
+                raise ImportError("no aiohttp")
+            return real_import(name, *args, **kwargs)
+
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.dict("sys.modules", {"httpx": mock_httpx}),
+            patch("builtins.__import__", side_effect=mock_import),
+        ):
+            await notifier._notify_http({"type": "edit", "data": {"edit_date": datetime(2026, 1, 2, 3, 4, 5)}})
+
+        kwargs = mock_httpx_client.post.call_args.kwargs
+        assert "json" not in kwargs
+        assert json.loads(kwargs["content"]) == {"type": "edit", "data": {"edit_date": "2026-01-02T03:04:05"}}
+        assert kwargs["headers"]["Content-Type"] == "application/json"
+
     async def test_notify_http_falls_back_to_httpx_when_aiohttp_unavailable(self):
         """_notify_http falls back to httpx when aiohttp is not installed."""
         notifier = RealtimeNotifier()
