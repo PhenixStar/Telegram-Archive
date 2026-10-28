@@ -3,10 +3,16 @@ FROM python:3.14-slim
 # Set working directory
 WORKDIR /app
 
-# Install system dependencies (ffmpeg for video thumbnail extraction)
-RUN apt-get update && apt-get install -y \
+# Install system dependencies (ffmpeg for video thumbnail extraction), and
+# upgrade ca-certificates: the base image's 20250419 still trusts the
+# compromised eMudhra intermediates; trixie-security distrusts them.
+# Fetch packages over HTTPS: plain-HTTP requests to the Debian CDN can hang
+# behind some networks, and the slim image already ships ca-certificates.
+RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources \
+    && apt-get update && apt-get install -y \
     gcc \
     ffmpeg \
+    && apt-get install -y --only-upgrade ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 # Install uv for fast, reproducible dependency installation
