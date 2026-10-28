@@ -4,6 +4,33 @@ All notable changes to this project are documented here.
 
 For upgrade instructions, see [Upgrading](#upgrading) at the bottom.
 
+## [7.18.2] - 2026-10-29
+
+Fork port of upstream v9.3.4–v9.4.2 fixes that apply to this fork.
+
+### Fixed
+- **Live updates over HTTP (SQLite) carry dates again** (upstream #594). The
+  push to the viewer's `/internal/push` used the HTTP client's `json=`, which
+  raises on the payload's datetimes, so those pushes never arrived. The body is
+  now serialized with the same encoder as the PostgreSQL path. Only matters
+  with `ENABLE_LISTENER=true`.
+- **Images stop trusting the compromised eMudhra intermediates** (upstream
+  #586): both Dockerfiles upgrade `ca-certificates` from trixie-security.
+- Both Dockerfiles fetch Debian packages over HTTPS; plain-HTTP requests to the
+  Debian CDN hung on this host and broke the build.
+
+### Security
+- aiohttp 3.13.5 → 3.14.5 and Pillow 12.2.0 → 13.0.0 (advisories closed
+  upstream in v9.3.5 / dependabot). Dev-only: filelock 4.2.4, virtualenv 21.15.1.
+
+### Not ported
+- #579 video stills: the fork already renders videos with `preload="none"` and a
+  poster, and its video thumbnail lane has no byte gate.
+- #577 truncated rich messages: 0 of 3 archived rich messages are partial.
+- #585 default `schedule` CMD: our compose files always pass a command.
+- #588/#592 OpenID Connect login and #591 QR-code login: new auth features,
+  left for an explicit decision.
+
 ## [7.18.1] - 2026-10-14
 
 ### Fixed
