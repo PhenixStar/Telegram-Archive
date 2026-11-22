@@ -259,11 +259,16 @@ class TestPreviewName:
 
 
 class TestCaptureSwitch:
-    def test_capture_fetching_is_off_by_default(self, monkeypatch):
+    def test_capture_fetching_is_on_by_default(self, monkeypatch):
         monkeypatch.delenv("FETCH_MAP_PREVIEWS", raising=False)
+        assert map_preview.map_previews_on_capture() is True
+
+    @pytest.mark.parametrize("value", ["false", "0", "no", "off"])
+    def test_it_can_be_turned_off(self, monkeypatch, value):
+        monkeypatch.setenv("FETCH_MAP_PREVIEWS", value)
         assert map_preview.map_previews_on_capture() is False
 
     @pytest.mark.parametrize("value", ["true", "1", "YES", " on "])
-    def test_it_is_opt_in(self, monkeypatch, value):
+    def test_it_turns_on(self, monkeypatch, value):
         monkeypatch.setenv("FETCH_MAP_PREVIEWS", value)
         assert map_preview.map_previews_on_capture() is True
