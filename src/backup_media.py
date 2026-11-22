@@ -114,6 +114,32 @@ class BackupMediaMixin:
         except Exception as e:
             logger.warning(f"Failed to download avatar for {file_id}: {e}")
 
+    async def _paths_still_named(self, entries: list[tuple[str, str | None]]) -> set[str]:
+        """The resolved paths among ``entries`` that a media row still names.
+
+        ``entries`` pairs a resolved path with the value as stored. A row may
+        store the same file absolutely or relative to the media root, so every
+        form is asked for. On a database error every path counts as named: a
+        file is never removed on doubt.
+        """
+        if not entries:
+            return set()
+        root = os.path.abspath(self.config.media_path)
+        forms: dict[str, str] = {}
+        for resolved, stored in entries:
+            forms[resolved] = resolved
+            if stored:
+                forms[stored] = resolved
+            relative = os.path.relpath(os.path.abspath(resolved), root)
+            if not relative.startswith(".."):
+                forms[relative.replace(os.sep, "/")] = resolved
+        try:
+            named = await self.db.referenced_file_paths(list(forms))
+        except Exception as e:
+            logger.warning(f"Could not check which media files are still in use: {type(e).__name__}")
+            return {resolved for resolved, _ in entries}
+        return {forms[value] for value in named if value in forms}
+
     async def _cleanup_existing_media(self, chat_id: int) -> None:
         """
         Delete existing media files and database records for a chat.
@@ -137,22 +163,34 @@ class BackupMediaMixin:
             deleted_records = 0
             freed_bytes = 0
 
+            entries: list[tuple[str, str | None]] = []
+            seen_paths: set[str] = set()
             for record in media_records:
                 file_path = record.get("file_path")
-                if file_path and os.path.exists(file_path):
-                    try:
-                        if os.path.islink(file_path):
-                            os.unlink(file_path)
-                            deleted_symlinks += 1
-                        else:
-                            freed_bytes += os.path.getsize(file_path)
-                            os.remove(file_path)
-                            deleted_files += 1
-                    except Exception as e:
-                        logger.warning(f"Failed to delete media file {file_path}: {e}")
+                # Several rows can name one entry (the same sticker sent twice).
+                if file_path and os.path.exists(file_path) and file_path not in seen_paths:
+                    seen_paths.add(file_path)
+                    entries.append((file_path, record.get("file_path")))
 
-            # Delete all media records from database for this chat
+            # Rows first, files second: a failed row delete raises here and
+            # removes nothing, and an entry another row still names stays.
             deleted_records = await self.db.delete_media_for_chat(chat_id)
+            still_named = await self._paths_still_named(entries)
+
+            for file_path, _stored in entries:
+                if file_path in still_named:
+                    continue
+                try:
+                    if os.path.islink(file_path):
+                        os.unlink(file_path)
+                        deleted_symlinks += 1
+                    else:
+                        freed_bytes += os.path.getsize(file_path)
+                        os.remove(file_path)
+                        deleted_files += 1
+                except Exception as e:
+                    # Type only: the path in an OSError message carries the chat-id folder.
+                    logger.warning(f"Failed to delete media file: {type(e).__name__}")
 
             # Clean up empty chat media directory
             chat_media_dir = os.path.join(self.config.media_path, str(chat_id))

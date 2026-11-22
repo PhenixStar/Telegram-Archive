@@ -4,12 +4,15 @@ Handles insert, query, update, delete for media files and message reactions.
 """
 
 import logging
+from collections.abc import Collection
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import and_, delete, func, or_, select, text, update
 
+from ..message_utils import utcnow_naive
 from .adapter import retry_on_locked
-from .models import Media, Message, Reaction, User
+from .models import Media, Message, Reaction, ReactionHistory, User
 
 logger = logging.getLogger(__name__)
 
@@ -167,6 +170,7 @@ class MediaMixin:
                     "file_name": m.file_name,
                     "file_size": m.file_size,
                     "downloaded": m.downloaded,
+                    "content_hash": m.content_hash,
                 }
                 for m in result.scalars()
             ]
@@ -205,83 +209,419 @@ class MediaMixin:
             await session.execute(stmt)
             await session.commit()
 
-    async def mark_media_for_redownload(self, media_id: str) -> None:
-        """Mark a media record as needing re-download."""
+    async def mark_media_for_redownload(self, media_id: str, *, keep_path: bool = False) -> None:
+        """Mark a media record as needing re-download.
+
+        ``keep_path`` keeps ``file_path``: the row still names the link whose
+        ``_shared`` file is gone, and the next download puts the bytes back
+        under that link's own target, so the link and every other link to the
+        same target resolve again. A row with a path stays in the media
+        verification set, which is what fetches it again here.
+        """
+        values: dict[str, Any] = {"downloaded": 0, "download_date": None}
+        if not keep_path:
+            values["file_path"] = None
         async with self.db_manager.async_session_factory() as session:
-            stmt = update(Media).where(Media.id == media_id).values(downloaded=0, file_path=None, download_date=None)
-            await session.execute(stmt)
+            await session.execute(update(Media).where(Media.id == media_id).values(**values))
             await session.commit()
+
+    async def get_media_paths_by_content_hash(self, content_hash: str, *, limit: int = 20) -> list[str]:
+        """Stored paths of media rows with this content hash.
+
+        The places a copy of the same bytes may already sit, for repairing a
+        row whose own file is gone. Paths as stored.
+        """
+        if not content_hash:
+            return []
+        async with self.db_manager.async_session_factory() as session:
+            stmt = (
+                select(Media.file_path)
+                .where(Media.content_hash == content_hash, Media.file_path.isnot(None))
+                .distinct()
+                .limit(limit)
+            )
+            return [value for (value,) in (await session.execute(stmt)).all()]
+
+    async def count_shared_blob_references(self, blobs: Collection[tuple[str, str | None]]) -> dict[str, int]:
+        """How many media rows still refer to each ``_shared`` blob, keyed by file name.
+
+        ``blobs`` pairs a file name with its content hash (or None). A row
+        refers to a blob when it names the same file (``file_name``) or holds
+        the same bytes (``content_hash``). Both count because neither is
+        complete alone: rows written before content hashing carry no hash, and
+        a blob reused for a duplicate under another name is named by its hash
+        only. A blob with any reference must stay. Unreferenced names are left out.
+        """
+        wanted = {name: content_hash for name, content_hash in blobs if name}
+        counts: dict[str, int] = {}
+        if not wanted:
+            return counts
+        async with self.db_manager.async_session_factory() as session:
+            for name, content_hash in wanted.items():
+                match = Media.file_name == name
+                if content_hash:
+                    match = or_(match, Media.content_hash == content_hash)
+                total = (await session.execute(select(func.count()).select_from(Media).where(match))).scalar_one()
+                if total:
+                    counts[name] = total
+        return counts
+
+    async def referenced_file_paths(self, values: Collection[str]) -> set[str]:
+        """The subset of ``values`` that some media row names as its ``file_path``."""
+        wanted = [value for value in dict.fromkeys(values) if value]
+        found: set[str] = set()
+        if not wanted:
+            return found
+        async with self.db_manager.async_session_factory() as session:
+            for start in range(0, len(wanted), 500):
+                stmt = select(Media.file_path).where(Media.file_path.in_(wanted[start : start + 500])).distinct()
+                found.update(value for (value,) in (await session.execute(stmt)).all())
+        return found
+
+    async def count_media_rows_in_folder(self, chat_id: int, folder_prefixes: Collection[str]) -> int:
+        """Media rows whose files sit in a chat's media folder.
+
+        A row belongs when it carries the chat id, or when its stored path
+        starts with one of ``folder_prefixes`` (a legacy row of another id form
+        can still point there).
+        """
+        prefixes = [prefix for prefix in folder_prefixes if prefix]
+        match = or_(Media.chat_id == chat_id, *(Media.file_path.startswith(p, autoescape=True) for p in prefixes))
+        async with self.db_manager.async_session_factory() as session:
+            return (await session.execute(select(func.count()).select_from(Media).where(match))).scalar_one()
+
+    async def iter_media_for_verification(self, batch_size: int = 500):
+        """Yield batches of the media rows that should have files on disk.
+
+        Same rows and fields as ``get_media_for_verification`` (plus
+        ``content_hash``), keyset-paginated on the primary key so memory stays
+        bounded on a large archive. Used by the ``check-media`` command.
+        """
+        last_id: str | None = None
+        while True:
+            async with self.db_manager.async_session_factory() as session:
+                stmt = (
+                    select(
+                        Media.id,
+                        Media.message_id,
+                        Media.chat_id,
+                        Media.type,
+                        Media.file_path,
+                        Media.file_name,
+                        Media.file_size,
+                        Media.downloaded,
+                        Media.content_hash,
+                    )
+                    .where(or_(Media.downloaded == 1, Media.file_path.isnot(None)))
+                    .order_by(Media.id)
+                    .limit(batch_size)
+                )
+                if last_id is not None:
+                    stmt = stmt.where(Media.id > last_id)
+                rows = (await session.execute(stmt)).all()
+            if not rows:
+                return
+            yield [
+                {
+                    "id": r[0],
+                    "message_id": r[1],
+                    "chat_id": r[2],
+                    "type": r[3],
+                    "file_path": r[4],
+                    "file_name": r[5],
+                    "file_size": r[6],
+                    "downloaded": r[7],
+                    "content_hash": r[8],
+                }
+                for r in rows
+            ]
+            last_id = rows[-1][0]
+            if len(rows) < batch_size:
+                return
 
     # ========== Reaction Operations ==========
 
-    @retry_on_locked()
     async def insert_reactions(self, message_id: int, chat_id: int, reactions: list[dict[str, Any]]) -> None:
-        """Insert reactions for a message using upsert to avoid sequence issues."""
+        """Store a message's full reaction snapshot (kept for callers of the old API).
+
+        Delegates to ``reconcile_reactions``: an emoji the snapshot no longer
+        holds is stamped as taken back rather than deleted. An empty list is
+        ignored, as it always was; a caller that knows the snapshot is full and
+        empty calls ``reconcile_reactions`` itself.
+        """
         if not reactions:
             return
-
-        async with self.db_manager.async_session_factory() as session:
-            # Delete existing reactions first
-            await session.execute(
-                delete(Reaction).where(and_(Reaction.message_id == message_id, Reaction.chat_id == chat_id))
-            )
-            await session.commit()
-
-        # Insert in a separate transaction to avoid sequence conflicts
-        async with self.db_manager.async_session_factory() as session:
-            for reaction in reactions:
-                try:
-                    r = Reaction(
-                        message_id=message_id,
-                        chat_id=chat_id,
-                        emoji=reaction["emoji"],
-                        user_id=reaction.get("user_id"),
-                        count=reaction.get("count", 1),
-                    )
-                    session.add(r)
-                    await session.flush()  # Flush each to catch errors early
-                except Exception as e:
-                    if "duplicate key" in str(e).lower() or "unique" in str(e).lower():
-                        # Sequence out of sync - reset and retry
-                        logger.warning("Reactions sequence out of sync, resetting...")
-                        await session.rollback()
-                        await self._reset_reactions_sequence()
-                        # Retry the insert
-                        async with self.db_manager.async_session_factory() as retry_session:
-                            r = Reaction(
-                                message_id=message_id,
-                                chat_id=chat_id,
-                                emoji=reaction["emoji"],
-                                user_id=reaction.get("user_id"),
-                                count=reaction.get("count", 1),
-                            )
-                            retry_session.add(r)
-                            await retry_session.commit()
-                        return  # Exit after recovery
-                    raise
-
-            await session.commit()
+        await self.reconcile_reactions(message_id, chat_id, reactions, mark_removed=True)
 
     async def _reset_reactions_sequence(self) -> None:
         """Reset the reactions table sequence to max(id) + 1."""
         async with self.db_manager.async_session_factory() as session:
             if self.db_manager.db_type == "postgresql":
-                await session.execute(
-                    text("SELECT setval('reactions_id_seq', COALESCE((SELECT MAX(id) FROM reactions), 0) + 1, false)")
-                )
+                for table in ("reactions", "reaction_history"):
+                    await session.execute(
+                        text(
+                            f"SELECT setval('{table}_id_seq', COALESCE((SELECT MAX(id) FROM {table}), 0) + 1, false)"
+                        )
+                    )
                 await session.commit()
-                logger.info("Reset reactions_id_seq sequence")
+                logger.info("Reset reactions_id_seq and reaction_history_id_seq sequences")
 
     async def get_reactions(self, message_id: int, chat_id: int) -> list[dict[str, Any]]:
-        """Get all reactions for a message."""
+        """Get the live reactions of a message.
+
+        Rows of a reaction that was taken back (``removed_at`` set) are kept
+        in the archive but are not part of the live count; ``get_removed_reactions``
+        lists them.
+        """
         async with self.db_manager.async_session_factory() as session:
             stmt = (
                 select(Reaction)
-                .where(and_(Reaction.message_id == message_id, Reaction.chat_id == chat_id))
+                .where(
+                    and_(
+                        Reaction.message_id == message_id,
+                        Reaction.chat_id == chat_id,
+                        Reaction.removed_at.is_(None),
+                    )
+                )
                 .order_by(Reaction.emoji)
             )
             result = await session.execute(stmt)
             return [{"emoji": r.emoji, "user_id": r.user_id, "count": r.count} for r in result.scalars()]
+
+    @retry_on_locked()
+    async def get_message_ids_with_reaction_rows(self, chat_id: int, message_ids: list[int]) -> set[int]:
+        """The subset of ``message_ids`` holding any reaction row (live or taken back) in this chat.
+
+        One indexed probe per commit batch lets the sweep skip reconciling an
+        empty snapshot for a message with no rows, the overwhelming majority,
+        where the reconcile could only be a no-op.
+        """
+        found: set[int] = set()
+        if not message_ids:
+            return found
+        async with self.db_manager.async_session_factory() as session:
+            # 500-id chunks keep the IN list under every backend's bind-parameter ceiling.
+            for start in range(0, len(message_ids), 500):
+                result = await session.execute(
+                    select(Reaction.message_id)
+                    .where(Reaction.chat_id == chat_id, Reaction.message_id.in_(message_ids[start : start + 500]))
+                    .distinct()
+                )
+                found.update(result.scalars().all())
+        return found
+
+    @retry_on_locked()
+    async def reconcile_reactions(
+        self,
+        message_id: int,
+        chat_id: int,
+        rows: list[dict[str, Any]],
+        *,
+        mark_removed: bool = True,
+        source: str | None = None,
+        _after_seq_reset: bool = False,
+    ) -> str:
+        """Make a message's stored reactions match a FULL snapshot, keeping what went.
+
+        ``rows`` is the complete current state as reaction rows
+        (``[{"emoji", "user_id", "count"}]``, the shape ``insert_reactions``
+        takes): one row per known reactor plus a ``user_id`` None row for the
+        rest. An emoji's total is the sum of its rows. Never pass a partial
+        snapshot: an emoji missing from ``rows`` is taken as gone.
+
+        - An emoji whose rows already match is left alone, so ``created_at``
+          (first seen) survives re-scans. One that changed gets its rows
+          rewritten, keeping the earliest ``created_at``.
+        - An emoji absent from ``rows`` is stamped ``removed_at`` (default) or,
+          with ``mark_removed`` False, deleted. This runs for an empty ``rows`` too.
+        - ``reaction_history`` gets a row for every emoji whose total differs
+          from the newest row kept for it (0 when it went), tagged ``source``.
+          An emoji with stored rows and no history first gets the baseline
+          those rows stand for, the same one migration 026 seeds.
+        - A message that is not archived is left alone.
+
+        Returns ``"reconciled"`` | ``"noop"`` | ``"no_message"``.
+        """
+        desired = _desired_reaction_rows(rows)
+        async with self.db_manager.async_session_factory() as session:
+            message_stmt = select(Message.id).where(Message.id == message_id, Message.chat_id == chat_id)
+            if not self._is_sqlite:
+                # Serialises two writers of one message's reactions on PostgreSQL;
+                # SQLite already allows one writer at a time.
+                message_stmt = message_stmt.with_for_update()
+            if (await session.execute(message_stmt)).first() is None:
+                return "no_message"
+
+            existing = (
+                (
+                    await session.execute(
+                        select(Reaction).where(Reaction.message_id == message_id, Reaction.chat_id == chat_id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            by_emoji: dict[str, list[Reaction]] = {}
+            for row in existing:
+                by_emoji.setdefault(row.emoji, []).append(row)
+            # What each emoji's rows held before this reconcile, for a baseline.
+            before = {
+                emoji: [(r.count, r.created_at, r.removed_at) for r in emoji_rows]
+                for emoji, emoji_rows in by_emoji.items()
+            }
+            newest_kept = await _newest_reaction_history(session, chat_id, message_id)
+
+            now = utcnow_naive()
+            changed = False
+            replaced: list[Reaction] = []
+            for emoji, wanted in desired.items():
+                emoji_rows = by_emoji.get(emoji, [])
+                current = {(r.user_id, r.count) for r in emoji_rows if r.removed_at is None}
+                if current == set(wanted.items()) and all(r.removed_at is None for r in emoji_rows):
+                    continue
+                first_seen = min((r.created_at for r in emoji_rows if r.created_at), default=now)
+                for row in emoji_rows:
+                    await session.delete(row)
+                for user_id, count in wanted.items():
+                    replaced.append(
+                        Reaction(
+                            message_id=message_id,
+                            chat_id=chat_id,
+                            emoji=emoji,
+                            user_id=user_id,
+                            count=count,
+                            created_at=first_seen,
+                            removed_at=None,
+                        )
+                    )
+                changed = True
+
+            for emoji, emoji_rows in by_emoji.items():
+                if emoji in desired:
+                    continue
+                for row in emoji_rows:
+                    if not mark_removed:
+                        await session.delete(row)
+                        changed = True
+                    elif row.removed_at is None:
+                        row.removed_at = now
+                        changed = True
+
+            history_written = False
+            for emoji in sorted(set(by_emoji) | set(desired)):
+                new_count = sum(desired.get(emoji, {}).values())
+                kept = newest_kept.get(emoji)
+                if kept is None and emoji in before:
+                    for state in _reaction_baseline(before[emoji], chat_id, message_id, emoji, now):
+                        session.add(state)
+                        kept = state.count
+                    history_written = True
+                if kept != new_count:
+                    session.add(
+                        ReactionHistory(
+                            chat_id=chat_id,
+                            message_id=message_id,
+                            emoji=emoji,
+                            count=new_count,
+                            previous_count=kept,
+                            observed_at=now,
+                            source=source,
+                        )
+                    )
+                    history_written = True
+
+            if not changed and not history_written:
+                return "noop"
+
+            try:
+                # Deletes first: a rewritten emoji reuses (emoji, user_id) pairs
+                # that uq_reaction holds until the old rows are gone.
+                await session.flush()
+                session.add_all(replaced)
+                await session.commit()
+            except Exception as e:
+                await session.rollback()
+                # A stale PostgreSQL serial (the long-standing reactions_id_seq
+                # drift) collides with a new row: reset it and apply the same
+                # snapshot once more, so it is not dropped until the next scan.
+                text_lower = str(e).lower()
+                if not _after_seq_reset and ("duplicate key" in text_lower or "unique" in text_lower):
+                    logger.warning("Reaction write collided, resetting sequences and retrying once")
+                    await self._reset_reactions_sequence()
+                    return await self.reconcile_reactions(
+                        message_id, chat_id, rows, mark_removed=mark_removed, source=source, _after_seq_reset=True
+                    )
+                raise
+            return "reconciled" if changed else "noop"
+
+    async def get_removed_reactions(self, chat_id: int, message_ids: list[int]) -> dict[int, list[dict[str, Any]]]:
+        """The reactions taken back of each message, for the viewer, newest first.
+
+        One entry per emoji, from its latest drop in ``reaction_history``: a
+        state whose count is below the one before it. ``count`` is how many
+        went, ``count_before`` the count before the drop (a partial drop reads
+        "2 of 7"), ``removed_at`` when the archive saw it, and ``back_at``
+        when an emoji taken back completely was seen again. An emoji with no
+        history falls back to its stamped rows: listed while it is not live,
+        with the count it had when it went. Never a reactor id.
+        """
+        result: dict[int, list[dict[str, Any]]] = {}
+        if not message_ids:
+            return result
+        history = await self.get_reaction_history(chat_id, message_ids)
+        tombstones: dict[int, dict[str, dict[str, Any]]] = {}
+        live: dict[int, set[str]] = {}
+        async with self.db_manager.async_session_factory() as session:
+            for start in range(0, len(message_ids), 500):
+                chunk = message_ids[start : start + 500]
+                stmt = select(Reaction.message_id, Reaction.emoji, Reaction.count, Reaction.removed_at).where(
+                    Reaction.chat_id == chat_id, Reaction.message_id.in_(chunk)
+                )
+                for message_id, emoji, count, removed_at in (await session.execute(stmt)).all():
+                    if removed_at is None:
+                        live.setdefault(message_id, set()).add(emoji)
+                        continue
+                    entry = tombstones.setdefault(message_id, {}).get(emoji)
+                    if entry is None:
+                        tombstones[message_id][emoji] = {"emoji": emoji, "count": count or 1, "removed_at": removed_at}
+                    else:
+                        entry["count"] += count or 1
+                        entry["removed_at"] = max(entry["removed_at"], removed_at)
+        for message_id in message_ids:
+            entries = _removed_reactions(
+                history.get(message_id, []), tombstones.get(message_id, {}), live.get(message_id, set())
+            )
+            if entries:
+                result[message_id] = entries
+        return result
+
+    async def get_reaction_history(self, chat_id: int, message_ids: list[int]) -> dict[int, list[dict[str, Any]]]:
+        """Every kept reaction state of each message, oldest first (``emoji``, ``count``,
+        ``previous_count``, ``observed_at``, ``source``). Messages with none are left out."""
+        result: dict[int, list[dict[str, Any]]] = {}
+        if not message_ids:
+            return result
+        async with self.db_manager.async_session_factory() as session:
+            for start in range(0, len(message_ids), 500):
+                stmt = (
+                    select(ReactionHistory)
+                    .where(
+                        ReactionHistory.chat_id == chat_id,
+                        ReactionHistory.message_id.in_(message_ids[start : start + 500]),
+                    )
+                    .order_by(ReactionHistory.message_id, ReactionHistory.observed_at, ReactionHistory.id)
+                )
+                for row in (await session.execute(stmt)).scalars():
+                    result.setdefault(row.message_id, []).append(
+                        {
+                            "emoji": row.emoji,
+                            "count": row.count,
+                            "previous_count": row.previous_count,
+                            "observed_at": row.observed_at,
+                            "source": row.source,
+                        }
+                    )
+        return result
 
     async def get_media_messages(
         self,
@@ -492,3 +832,126 @@ class MediaMixin:
             )
             result = await session.execute(stmt)
             return {row[0]: row[1] for row in result.all()}
+
+
+# ========== Reaction helpers (module level: no adapter state) ==========
+
+
+def _desired_reaction_rows(rows: list[dict[str, Any]]) -> dict[str, dict[int | None, int]]:
+    """A snapshot's rows as {emoji: {user_id: count}}, positive counts only.
+
+    Duplicate (emoji, user_id) pairs are summed, so uq_reaction can never
+    collide on a snapshot that names one reactor twice.
+    """
+    desired: dict[str, dict[int | None, int]] = {}
+    for row in rows:
+        emoji = row.get("emoji")
+        if not emoji:
+            continue
+        try:
+            count = int(row.get("count", 1) or 0)
+        except (TypeError, ValueError):
+            continue
+        if count <= 0:
+            continue
+        per_user = desired.setdefault(emoji, {})
+        user_id = row.get("user_id")
+        per_user[user_id] = per_user.get(user_id, 0) + count
+    return desired
+
+
+async def _newest_reaction_history(session, chat_id: int, message_id: int) -> dict[str, int]:
+    """The count of the newest ``reaction_history`` row per emoji of one message."""
+    ranked = (
+        select(
+            ReactionHistory.emoji,
+            ReactionHistory.count,
+            func.row_number()
+            .over(
+                partition_by=ReactionHistory.emoji,
+                order_by=(ReactionHistory.observed_at.desc(), ReactionHistory.id.desc()),
+            )
+            .label("rank"),
+        )
+        .where(ReactionHistory.chat_id == chat_id, ReactionHistory.message_id == message_id)
+        .subquery()
+    )
+    result = await session.execute(select(ranked.c.emoji, ranked.c.count).where(ranked.c.rank == 1))
+    return {row.emoji: row.count for row in result}
+
+
+def _reaction_baseline(
+    rows: list[tuple[int | None, datetime | None, datetime | None]],
+    chat_id: int,
+    message_id: int,
+    emoji: str,
+    now: datetime,
+) -> list[ReactionHistory]:
+    """The history an emoji's stored rows stand for, before it had any.
+
+    ``rows`` are (count, created_at, removed_at) as stored before the
+    reconcile. One state with the last total they held: the live rows' sum
+    when any is live, else every row's (the count it had when it went), a
+    stamped row without a positive count read as one. It is dated when the
+    archive first saw the emoji. An emoji taken back gets a second state,
+    count 0, dated by its latest stamp. Migration 026 seeds exactly this in SQL.
+    """
+    live = [count or 0 for count, _created, removed in rows if removed is None]
+    if live:
+        total = sum(live)
+    else:
+        total = sum(count if count and count > 0 else 1 for count, _created, _removed in rows)
+    total = total if total > 0 else 1
+    first_seen = min((created or removed or now) for _count, created, removed in rows)
+    key = {"chat_id": chat_id, "message_id": message_id, "emoji": emoji}
+    baseline = [ReactionHistory(**key, count=total, previous_count=None, observed_at=first_seen, source="baseline")]
+    if not live:
+        baseline.append(
+            ReactionHistory(
+                **key,
+                count=0,
+                previous_count=total,
+                observed_at=max(removed for _count, _created, removed in rows if removed is not None),
+                source="baseline",
+            )
+        )
+    return baseline
+
+
+def _removed_reactions(
+    history: list[dict[str, Any]], tombstones: dict[str, dict[str, Any]], live: set[str]
+) -> list[dict[str, Any]]:
+    """The reactions taken back of one message, newest first, one entry per emoji.
+
+    See ``MediaMixin.get_removed_reactions`` for the fields.
+    """
+    by_emoji: dict[str, list[dict[str, Any]]] = {}
+    for state in history:
+        by_emoji.setdefault(state["emoji"], []).append(state)
+    entries: list[dict[str, Any]] = []
+    for emoji, states in by_emoji.items():
+        drop_index = None
+        for index, state in enumerate(states):
+            previous = state["previous_count"]
+            if previous is not None and state["count"] < previous:
+                drop_index = index
+        if drop_index is None:
+            continue
+        drop = states[drop_index]
+        back_at = None
+        if drop["count"] == 0:
+            back_at = next((later["observed_at"] for later in states[drop_index + 1 :] if later["count"] > 0), None)
+        entries.append(
+            {
+                "emoji": emoji,
+                "count": drop["previous_count"] - drop["count"],
+                "count_before": drop["previous_count"],
+                "removed_at": drop["observed_at"],
+                "back_at": back_at,
+            }
+        )
+    for emoji, removed in tombstones.items():
+        if emoji in by_emoji or emoji in live:
+            continue
+        entries.append({**removed, "count_before": removed["count"], "back_at": None})
+    return sorted(entries, key=lambda removed: (removed["removed_at"], removed["emoji"]), reverse=True)

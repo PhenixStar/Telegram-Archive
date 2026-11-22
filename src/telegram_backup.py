@@ -49,8 +49,17 @@ from .folder_utils import (
     resolve_include_folder_chat_ids,
 )
 from .media_errors import is_media_location_error
-from .media_integrity import ShortDownloadError, check_complete_download, declared_document_size, visible_media_root
-from .message_utils import utcnow_naive
+from .media_integrity import (
+    PRESENT,
+    RESTORED,
+    ShortDownloadError,
+    check_complete_download,
+    declared_document_size,
+    repair_media_row,
+    resolve_stored_media_path,
+    visible_media_root,
+)
+from .message_utils import METADATA_ONLY_MEDIA_TYPES, broken_shared_link_target, place_copy, utcnow_naive
 from .parallel_download import ParallelDownloader
 from .rich_message import effective_message_text, rich_message_of
 from .telegram_stall_guard import (
@@ -284,6 +293,50 @@ async def complete_rich_message(client, message) -> bool:
             message.rich_message = whole
             return True
     return False
+
+
+
+def _reaction_rows(snapshot: list[dict]) -> list[dict]:
+    """A per-emoji snapshot (``emoji``, ``count``, ``user_ids``) as reaction rows.
+
+    One row per reactor Telegram names (count 1) plus one ``user_id`` None row
+    for the rest of the count, the shape the ``reactions`` table keeps.
+    """
+    rows: list[dict] = []
+    for reaction in snapshot:
+        user_ids = reaction.get("user_ids") or []
+        if user_ids:
+            for user_id in user_ids:
+                rows.append({"emoji": reaction["emoji"], "user_id": user_id, "count": 1})
+            remaining = (reaction.get("count") or 0) - len(user_ids)
+            if remaining > 0:
+                rows.append({"emoji": reaction["emoji"], "user_id": None, "count": remaining})
+        else:
+            rows.append({"emoji": reaction["emoji"], "user_id": None, "count": reaction.get("count", 1)})
+    return rows
+
+
+def _flag_reaction_snapshot(message, message_data: dict) -> None:
+    """Say whether ``message_data["reactions"]`` is a whole, full snapshot.
+
+    The extraction answers ``[]`` both for a message without reactions and
+    when it failed part-way, and a failed one would mark every reaction as
+    taken back. Each Telegram result yields one entry, so fewer entries than
+    results means it failed: ``reactions`` becomes None and nothing is
+    reconciled. A ``min`` payload is partial and flagged ``_reactions_min``.
+    """
+    reactions_obj = getattr(message, "reactions", None)
+    message_data["_reactions_min"] = getattr(reactions_obj, "min", False) is True
+    if reactions_obj is None:
+        return
+    try:
+        expected = len(getattr(reactions_obj, "results", None) or [])
+    except TypeError:
+        message_data["reactions"] = None
+        return
+    extracted = message_data.get("reactions")
+    if not isinstance(extracted, list) or len(extracted) != expected:
+        message_data["reactions"] = None
 
 
 class TelegramBackup(BackupMediaMixin, BackupExtractionMixin):
@@ -1208,11 +1261,17 @@ class TelegramBackup(BackupMediaMixin, BackupExtractionMixin):
         missing_files = []
         corrupted_files = []
         skipped_symlinks = 0
+        broken_links = 0
 
         # Phase 1: Check which files need re-downloading
         for record in media_records:
             file_path = record.get("file_path")
             if not file_path:
+                continue
+            # A location, contact or poll has no file to check. Older releases
+            # gave some such rows a .bin path and a link; that path is a
+            # leftover, not a missing file.
+            if record.get("type") in METADATA_ONLY_MEDIA_TYPES:
                 continue
 
             # Detect "truly missing" via lexists so an existing symlink
@@ -1226,9 +1285,15 @@ class TelegramBackup(BackupMediaMixin, BackupExtractionMixin):
 
             # Trust symlinks: their content is managed externally and may
             # be unreachable from this process. We cannot meaningfully
-            # check size or emptiness without following the link.
+            # check size or emptiness without following the link. A link
+            # into _shared whose _shared entry is gone is the one exception:
+            # nothing anywhere holds its bytes.
             if os.path.islink(file_path):
-                skipped_symlinks += 1
+                if self._broken_shared_link(file_path):
+                    broken_links += 1
+                    missing_files.append(record)
+                else:
+                    skipped_symlinks += 1
                 continue
 
             # Check if file is empty (interrupted download)
@@ -1243,6 +1308,25 @@ class TelegramBackup(BackupMediaMixin, BackupExtractionMixin):
                 # Allow 1% tolerance for size differences (encoding variations)
                 if abs(actual_size - expected_size) > expected_size * 0.01:
                     corrupted_files.append(record)
+
+        # A missing file is first looked for on disk: under its name elsewhere
+        # in _shared, in the chat's other id-form folder, or at another row
+        # with the same content hash. Only what has no copy goes to Telegram.
+        if missing_files:
+            restored = 0
+            still_missing = []
+            for record in missing_files:
+                try:
+                    outcome = await repair_media_row(self.db, record, self.config.media_path, refetch=False)
+                except Exception as e:
+                    logger.warning(f"Could not look for a copy of a missing media file: {type(e).__name__}")
+                    outcome = None
+                if outcome in (RESTORED, PRESENT):
+                    restored += 1
+                else:
+                    still_missing.append(record)
+            missing_files = still_missing
+            logger.info(f"Restored {restored} missing media files from copies on disk ({broken_links} broken links)")
 
         total_issues = len(missing_files) + len(corrupted_files)
         if total_issues == 0:
@@ -1316,13 +1400,16 @@ class TelegramBackup(BackupMediaMixin, BackupExtractionMixin):
                         # re-download can still fail, and a partially readable file
                         # is better than none. It is removed once a replacement is
                         # safely on disk.
+                        # A broken link is not set aside (os.path.exists is
+                        # False for it): it holds nothing, and the download
+                        # fills its _shared entry in place.
                         file_path = record.get("file_path")
                         if file_path and os.path.exists(file_path):
                             backup_path = f"{file_path}.verify-bak"
                             os.replace(file_path, backup_path)
 
                         # Re-download using existing method
-                        result = await self._process_media(msg, chat_id)
+                        result = self._fill_broken_row_path(record, await self._process_media(msg, chat_id))
                         if result and result.get("downloaded"):
                             # Insert media record (message already exists for re-downloads)
                             await self.db.insert_media(result)
@@ -1348,6 +1435,39 @@ class TelegramBackup(BackupMediaMixin, BackupExtractionMixin):
         logger.info(f"Re-downloaded: {redownloaded} files")
         logger.info(f"Failed/Unrecoverable: {failed} files")
         logger.info("=" * 60)
+
+    def _broken_shared_link(self, path: str | None) -> str | None:
+        """The missing ``_shared`` entry behind a broken chat-folder link, or None."""
+        if not path:
+            return None
+        return broken_shared_link_target(path, os.path.join(self.config.media_path, "_shared"))
+
+    def _fill_broken_row_path(self, existing: dict | None, result: dict | None) -> dict | None:
+        """Put a fresh download under the broken link the row already names.
+
+        A row whose link lost its ``_shared`` file keeps that ``file_path``.
+        The download names its file after the current Telegram file name,
+        which can differ from the name the link holds (legacy or renamed
+        files), so the bytes are also placed at the link's own target. That
+        link, and every other link to the same target, resolve again, and the
+        row keeps the path it had.
+        """
+        if not isinstance(existing, dict) or not isinstance(result, dict) or not result.get("downloaded"):
+            return result
+        old_path = resolve_stored_media_path(existing.get("file_path"), self.config.media_path)
+        missing_target = self._broken_shared_link(old_path)
+        new_path = resolve_stored_media_path(result.get("file_path"), self.config.media_path)
+        if not missing_target or not new_path or not os.path.isfile(new_path):
+            return result
+        try:
+            place_copy(new_path, missing_target)
+        except FileExistsError:
+            pass  # restored meanwhile
+        except OSError as e:
+            # Type only: the path carries the chat-id folder.
+            logger.warning(f"Could not restore the file behind a broken media link: {type(e).__name__}")
+            return result
+        return {**result, "file_path": existing["file_path"]}
 
     @staticmethod
     def _restore_verify_backup(backup_path: str | None, file_path: str | None) -> None:
@@ -1571,6 +1691,7 @@ class TelegramBackup(BackupMediaMixin, BackupExtractionMixin):
         whole = await complete_rich_message(self.client, message)
         message_data = await super()._process_message(message, chat_id)
         message_data["text_may_be_truncated"] = not whole
+        _flag_reaction_snapshot(message, message_data)
         return message_data
 
     async def _process_message_isolated(self, message, chat_id: int) -> dict | None:
@@ -1685,22 +1806,44 @@ class TelegramBackup(BackupMediaMixin, BackupExtractionMixin):
             if msg.get("_media_data"):
                 await self.db.insert_media(msg["_media_data"])
 
+        await self._reconcile_batch_reactions(batch_data, chat_id)
+
+    async def _reconcile_batch_reactions(self, batch_data: list[dict], chat_id: int) -> None:
+        """Bring each message's stored reactions to its snapshot, keeping what was taken back.
+
+        ``reactions`` None means extraction failed: nothing is reconciled, so
+        a shape Telethon changed can never mark a valid reaction as taken
+        back. An empty snapshot can only take reactions back when rows are
+        stored, so one batched probe skips the reaction-free majority. A
+        ``min`` snapshot is partial (Telegram may leave out this account's own
+        reaction), so it is stored only for a message with no rows yet, where
+        it can add reactions and never mark one as taken back. With rows it
+        waits for a full snapshot.
+        """
+        probe_ids: list[int] = []
         for msg in batch_data:
-            if msg.get("reactions"):
-                reactions_list: list[dict] = []
-                for reaction in msg["reactions"]:
-                    if reaction.get("user_ids") and len(reaction["user_ids"]) > 0:
-                        for user_id in reaction["user_ids"]:
-                            reactions_list.append({"emoji": reaction["emoji"], "user_id": user_id, "count": 1})
-                        remaining = reaction.get("count", 0) - len(reaction["user_ids"])
-                        if remaining > 0:
-                            reactions_list.append({"emoji": reaction["emoji"], "user_id": None, "count": remaining})
-                    else:
-                        reactions_list.append(
-                            {"emoji": reaction["emoji"], "user_id": None, "count": reaction.get("count", 1)}
-                        )
-                if reactions_list:
-                    await self.db.insert_reactions(msg["id"], chat_id, reactions_list)
+            observed = msg.get("reactions")
+            if msg.get("_reactions_min"):
+                if observed:
+                    probe_ids.append(msg["id"])
+            elif observed == []:
+                probe_ids.append(msg["id"])
+        stored_ids: set[int] = set()
+        if probe_ids:
+            stored_ids = await self.db.get_message_ids_with_reaction_rows(chat_id, probe_ids)
+
+        for msg in batch_data:
+            observed = msg.get("reactions")
+            if observed is None:
+                continue
+            if msg.get("_reactions_min"):
+                if not observed or msg["id"] in stored_ids:
+                    continue
+            elif not observed and msg["id"] not in stored_ids:
+                continue
+            await self.db.reconcile_reactions(
+                msg["id"], chat_id, _reaction_rows(observed), mark_removed=True, source="backup"
+            )
 
     async def _fill_gap_range(self, entity, chat_id: int, gap_start: int, gap_end: int) -> int:
         """Fetch messages for a single gap range and insert them.

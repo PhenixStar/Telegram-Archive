@@ -20,6 +20,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -257,6 +258,12 @@ class Reaction(Base):
     user_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("users.id", ondelete="SET NULL"))
     count: Mapped[int] = mapped_column(Integer, default=1)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, server_default=func.now())
+    # Taken back (025): when a full reaction snapshot no longer holds this
+    # emoji, its rows are stamped here instead of being deleted, so the archive
+    # keeps that the reaction existed. Live reads (``get_reactions``) skip rows
+    # with removed_at set; ``get_removed_reactions`` lists them. A partial
+    # (``min``) snapshot never stamps a row.
+    removed_at: Mapped[datetime | None] = mapped_column(DateTime)
 
     # Relationship to message (composite foreign key)
     message: Mapped[Message] = relationship(
@@ -273,6 +280,59 @@ class Reaction(Base):
         UniqueConstraint("message_id", "chat_id", "emoji", "user_id", name="uq_reaction"),
         Index("idx_reactions_message", "message_id", "chat_id"),
         Index("idx_reactions_user", "user_id"),
+    )
+
+
+# The rows that record a reaction count going down ("taken back").
+REACTION_TAKEN_BACK_WHERE = text("count < previous_count")
+
+
+class ReactionHistory(Base):
+    """Every count the archive observed of one emoji on one message, append-only (026).
+
+    ``reactions`` keeps the current rows of each emoji, and a ``removed_at``
+    stamp when it went. A count that dropped without reaching zero overwrote
+    the earlier count, and an emoji given again replaced its stamped rows, so
+    both earlier states were lost. ``reconcile_reactions`` adds a row here
+    whenever an emoji's total count differs from the newest row kept for it.
+    ``count`` 0 records that the emoji was taken back completely, and
+    ``previous_count`` is the count of the row before it (NULL for the first),
+    so a drop reads without a second lookup.
+
+    Rows with ``source`` "baseline" were copied from ``reactions`` when the
+    history began (migration 026, or the first reconcile of an emoji that had
+    rows and no history). Per-emoji totals only: no reactor ids.
+    """
+
+    __tablename__ = "reaction_history"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    message_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    emoji: Mapped[str] = mapped_column(String(50), nullable=False)
+    count: Mapped[int] = mapped_column(Integer, nullable=False)
+    previous_count: Mapped[int | None] = mapped_column(Integer)
+    observed_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow_naive)
+    source: Mapped[str | None] = mapped_column(String(16))
+
+    __table_args__ = (
+        # Inert on SQLite (foreign keys are not enforced there): the explicit
+        # deletes in the message and chat delete paths do the work.
+        ForeignKeyConstraint(
+            ["message_id", "chat_id"],
+            ["messages.id", "messages.chat_id"],
+            name="fk_reaction_history_message",
+            ondelete="CASCADE",
+        ),
+        Index("ix_reaction_history_message", "chat_id", "message_id"),
+        # Drops only, newest first, for a future "what changed" feed: the
+        # partial index never holds the far more common increases.
+        Index(
+            "ix_reaction_history_taken_back",
+            "observed_at",
+            sqlite_where=REACTION_TAKEN_BACK_WHERE,
+            postgresql_where=REACTION_TAKEN_BACK_WHERE,
+        ),
     )
 
 

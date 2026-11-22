@@ -458,7 +458,9 @@ class TestBackupCheckpointing(unittest.TestCase):
 
         backup.db.insert_messages_batch.assert_awaited_once_with(batch)
         backup.db.insert_media.assert_awaited_once_with({"file_path": "/a.jpg"})
-        backup.db.insert_reactions.assert_awaited_once()
+        backup.db.reconcile_reactions.assert_awaited_once_with(
+            2, 100, [{"emoji": "👍", "user_id": None, "count": 3}], mark_removed=True, source="backup"
+        )
 
 
 if __name__ == "__main__":
