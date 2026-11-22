@@ -4,6 +4,22 @@ All notable changes to this project are documented here.
 
 For upgrade instructions, see [Upgrading](#upgrading) at the bottom.
 
+## [7.18.3] - 2026-11-23
+
+### Security
+- pyasn1 0.6.3 → 0.6.5 in both images, closing four denial-of-service advisories
+  (upstream #606, v9.5.1).
+
+### Not ported (upstream v9.3.1–v9.8.0, reviewed 2026-11-23)
+- #579 video stills and #577 truncated rich messages: same reasons as 7.18.2 (the
+  archive still holds 3 rich messages, none partial). Ported and tested anyway on
+  branches `port/video-stills` and `port/rich-message-complete`, ready if wanted.
+- #600, #610, #613, #614, #616 listener and deletion-sync changes: `ENABLE_LISTENER`
+  and `SYNC_DELETIONS_EDITS` are off in both accounts.
+- #625/#627 offline HTML chat export, #588/#591/#592 OIDC and QR login, #601-#603
+  "What changed" feed and export catch-up: features this fork does not run.
+- #629 logo, #634 Python 3.15 base image, docs and routine dependency bumps.
+
 ## [7.18.2] - 2026-10-29
 
 Fork port of upstream v9.3.4–v9.4.2 fixes that apply to this fork.
