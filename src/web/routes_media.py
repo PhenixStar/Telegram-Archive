@@ -3,13 +3,14 @@
 import mimetypes
 import re
 import time
-from pathlib import Path
+from pathlib import Path as FilePath
 from urllib.parse import quote
 
-from fastapi import APIRouter, Cookie, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Cookie, Depends, HTTPException, Path, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 from ..db.adapter_media import CUSTOM_EMOJI_DIR, CUSTOM_EMOJI_FILE_RE, custom_emoji_document_id
+from ..message_utils import normalize_media_path
 from . import dependencies as deps
 from .dependencies import (
     AUTH_COOKIE_NAME,
@@ -23,8 +24,8 @@ from .dependencies import (
 
 router = APIRouter()
 
-templates_dir = Path(__file__).parent / "templates"
-static_dir = Path(__file__).parent / "static"
+templates_dir = FilePath(__file__).parent / "templates"
+static_dir = FilePath(__file__).parent / "static"
 
 
 @router.get("/sw.js")
@@ -301,6 +302,47 @@ async def serve_media(path: str, download: int = Query(0), user: UserContext = D
     if not _is_inline_safe(content_type):
         return FileResponse(resolved, filename=resolved.name, content_disposition_type="attachment")
     return FileResponse(resolved)
+
+
+@router.get("/api/chats/{chat_id}/messages/{message_id}/media-versions/{number}")
+async def serve_media_version(
+    chat_id: int,
+    message_id: int,
+    number: int = Path(..., ge=1, le=999_999_999),
+    download: int = Query(0),
+    user: UserContext = Depends(require_auth),
+):
+    """Serve an earlier photo or file of a message, one a later edit replaced.
+
+    ``number`` is the media's position among the message's earlier media
+    (``get_message_versions`` numbers them, 1 for the first kept). The chat
+    check comes first, the row lookup is bound to the chat and the message in
+    SQL, and the stored path is resolved and contained in the media root like
+    ``serve_media``. A login whose downloads are off may view it, not download it.
+    """
+    user_chat_ids = get_user_chat_ids(user)
+    if user_chat_ids is not None and chat_id not in user_chat_ids:
+        raise HTTPException(status_code=403, detail="Access denied")
+    if user.no_download and download:
+        raise HTTPException(status_code=403, detail="Downloads disabled for this account")
+    if not deps._media_root:
+        raise HTTPException(status_code=404, detail="Media directory not configured")
+
+    row = await deps.db.get_media_version(chat_id, message_id, number)
+    relative = normalize_media_path(row.get("file_path"), deps._media_root) if row and row.get("downloaded") else None
+    if not relative:
+        raise HTTPException(status_code=404, detail="File not found")
+    try:
+        resolved = (deps._media_root / relative).resolve(strict=True)
+    except (OSError, ValueError):
+        raise HTTPException(status_code=404, detail="File not found")
+    if not resolved.is_relative_to(deps._media_root) or not resolved.is_file():
+        raise HTTPException(status_code=404, detail="File not found")
+
+    content_type, _ = mimetypes.guess_type(resolved.name)
+    if download or not _is_inline_safe(content_type):
+        return FileResponse(resolved, filename=row.get("file_name") or resolved.name, content_disposition_type="attachment")
+    return FileResponse(resolved, headers={"Cache-Control": "private, max-age=86400"})
 
 
 def _is_inline_safe(content_type: str | None) -> bool:

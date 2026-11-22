@@ -283,6 +283,40 @@ async def get_chat_avatars(
     }
 
 
+async def _attach_removed_reactions(chat_id: int, messages: list[dict]) -> None:
+    """Set ``removed_reactions`` on each row: the reactions taken back, newest first.
+
+    One entry per emoji (``get_removed_reactions``): ``count`` is how many went,
+    ``count_before`` the count before the drop (higher for a partial drop),
+    ``removed_at`` when the archive saw it and ``back_at`` when an emoji taken
+    back completely was seen again. Never a reactor id. The caller has already
+    checked the chat, and the read is bound to it.
+    """
+    ids = [msg["id"] for msg in messages if isinstance(msg, dict) and msg.get("id") is not None]
+    removed = await deps.db.get_removed_reactions(chat_id, ids) if ids else {}
+    for msg in messages:
+        if isinstance(msg, dict):
+            msg["removed_reactions"] = removed.get(msg.get("id"), [])
+
+
+def media_version_url(chat_id: int, message_id: int, number: int) -> str:
+    """The URL of an earlier media of a message (``routes_media.serve_media_version``)."""
+    return f"/api/chats/{chat_id}/messages/{message_id}/media-versions/{number}"
+
+
+def _shape_version_media(media: dict, chat_id: int, message_id: int) -> None:
+    """Turn an earlier media row into what the viewer gets: a ``url`` instead of the path.
+
+    The URL names the chat, the message and the media's position among the
+    message's earlier media, so no stored path or archive-wide id is sent. A
+    file that was never downloaded gets no URL.
+    """
+    has_file = bool(media.pop("file_path", None)) and bool(media.get("downloaded"))
+    media.pop("id", None)
+    number = media.pop("number", None)
+    media["url"] = media_version_url(chat_id, message_id, number) if has_file and number else None
+
+
 @router.get("/api/chats/{chat_id}/messages")
 async def get_messages(
     chat_id: int,
@@ -298,12 +332,19 @@ async def get_messages(
     date_to: str | None = None,
     topic_id: int | None = None,
     deleted_only: bool = False,
+    edited_only: bool = False,
 ):
     """Get messages for a specific chat with user and media info.
 
     ``deleted_only=true`` keeps only the messages deleted in Telegram that the
     archive kept (``is_deleted=1``), newest first. It reads, never writes, and
     runs after the chat-access check above, so it cannot widen what a viewer sees.
+
+    ``edited_only=true`` does the same for edits: the messages Telegram marks
+    as edited (``edit_date`` set and ``edit_hide`` not) or with at least one
+    earlier version kept. The same read-only narrowing, inside the same chat.
+
+    Every row carries ``removed_reactions`` (``_attach_removed_reactions``).
     """
     user_chat_ids = get_user_chat_ids(user)
     if user_chat_ids is not None and chat_id not in user_chat_ids:
@@ -331,7 +372,9 @@ async def get_messages(
             date_to=parsed_date_to,
             topic_id=topic_id,
             deleted_only=deleted_only,
+            edited_only=edited_only,
         )
+        await _attach_removed_reactions(chat_id, messages)
         return messages
     except Exception as e:
         logger.error(f"Error fetching messages: {e}", exc_info=True)
@@ -345,13 +388,24 @@ async def get_message_versions(
     user: UserContext = Depends(require_auth),
     limit: int = Query(100, ge=1, le=500),
 ):
-    """Get preserved previous versions for a message."""
+    """Get preserved previous versions for a message, newest first.
+
+    Each version carries its own formatting (``entities``, ``rich_message``),
+    ``captured_at`` and ``source``. A version whose photo or file a later edit
+    replaced carries it as ``media``: each item gets a ``url`` to the earlier
+    file (``serve_media_version``) when it was downloaded, and the stored path
+    and the archive's row id never leave the server.
+    """
     user_chat_ids = get_user_chat_ids(user)
     if user_chat_ids is not None and chat_id not in user_chat_ids:
         raise HTTPException(status_code=403, detail="Access denied")
 
     try:
-        return await deps.db.get_message_versions(chat_id=chat_id, message_id=message_id, limit=limit)
+        versions = await deps.db.get_message_versions(chat_id=chat_id, message_id=message_id, limit=limit)
+        for version in versions:
+            for media in version.get("media") or ():
+                _shape_version_media(media, chat_id, message_id)
+        return versions
     except Exception as e:
         logger.error(f"Error fetching message versions: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="Internal server error")
@@ -387,6 +441,7 @@ async def get_message_context(
         result = await deps.db.get_messages_around(chat_id, msg_id, count=50)
         if not result:
             raise HTTPException(status_code=403, detail="Access denied")
+        await _attach_removed_reactions(chat_id, result.get("messages") or [])
         return result
     except HTTPException:
         raise

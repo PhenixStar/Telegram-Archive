@@ -1126,6 +1126,7 @@ class MessageMixin:
         date_to: datetime | None = None,
         topic_id: int | None = None,
         deleted_only: bool = False,
+        edited_only: bool = False,
     ) -> list[dict[str, Any]]:
         """
         Get messages with user info and media info for web viewer.
@@ -1153,9 +1154,13 @@ class MessageMixin:
             deleted_only: Keep only the rows deleted in Telegram that the archive
                 kept (``is_deleted=1``). A read-only narrowing that combines with
                 every other filter and cursor.
+            edited_only: Keep only the edited rows (``_edited_predicate``): marked
+                edited by Telegram, or with an earlier version kept. Combines like
+                ``deleted_only``.
 
         Returns:
-            List of message dictionaries with user and media info
+            List of message dictionaries with user and media info. Every row
+            carries ``version_count`` and ``snapshots`` (``_attach_history_counts``).
         """
         async with self.db_manager.async_session_factory() as session:
             # Build query with joins - v6.0.0: join on composite key
@@ -1192,6 +1197,10 @@ class MessageMixin:
             # The viewer's "Deleted only" list: the kept deletions of this chat.
             if deleted_only:
                 stmt = stmt.where(Message.is_deleted == 1)
+
+            # The viewer's "Edited only" list: what the bubble marks as edited.
+            if edited_only:
+                stmt = stmt.where(self._edited_predicate())
 
             if search:
                 digits_only = re.sub(r'[^\d]', '', search)
@@ -1269,30 +1278,10 @@ class MessageMixin:
 
                 messages.append(msg)
 
-            version_counts = {msg["id"]: 0 for msg in messages}
-            version_count_message_ids = [msg["id"] for msg in messages]
-            if version_count_message_ids:
-                count_stmt = (
-                    select(MessageVersion.message_id, func.count(MessageVersion.id).label("version_count"))
-                    .where(
-                        and_(
-                            MessageVersion.chat_id == chat_id,
-                            MessageVersion.message_id.in_(version_count_message_ids),
-                        )
-                    )
-                    .group_by(MessageVersion.message_id)
-                )
-                count_result = await session.execute(count_stmt)
-                version_counts.update({row.message_id: int(row.version_count or 0) for row in count_result})
-
-            # The newest kept state of each message's poll and link preview.
-            newest_snapshots = await self._newest_snapshots_of_page(session, chat_id, version_count_message_ids)
+            await self._attach_history_counts(session, chat_id, messages)
 
             # Get reply texts and reactions for each message
             for msg in messages:
-                msg["version_count"] = version_counts.get(msg["id"], 0)
-                msg["snapshots"] = self._snapshots_for_row(msg, newest_snapshots.get(msg["id"], {}))
-
                 if msg.get("reply_to_msg_id") and not msg.get("reply_to_text"):
                     reply_result = await session.execute(
                         select(Message.text).where(
@@ -1316,6 +1305,47 @@ class MessageMixin:
                 msg["reactions"] = list(reactions_by_emoji.values())
 
             return messages
+
+    async def _attach_history_counts(self, session, chat_id: int, messages: list[dict[str, Any]]) -> None:
+        """Set ``version_count`` (earlier versions kept) and ``snapshots`` (the newest
+        later poll and link-preview state) on each row of a page, in a few grouped reads."""
+        message_ids = [msg["id"] for msg in messages]
+        version_counts: dict[int, int] = {}
+        if message_ids:
+            count_stmt = (
+                select(MessageVersion.message_id, func.count(MessageVersion.id).label("version_count"))
+                .where(and_(MessageVersion.chat_id == chat_id, MessageVersion.message_id.in_(message_ids)))
+                .group_by(MessageVersion.message_id)
+            )
+            count_result = await session.execute(count_stmt)
+            version_counts = {row.message_id: int(row.version_count or 0) for row in count_result}
+        newest_snapshots = await self._newest_snapshots_of_page(session, chat_id, message_ids)
+        for msg in messages:
+            msg["version_count"] = version_counts.get(msg["id"], 0)
+            msg["snapshots"] = self._snapshots_for_row(msg, newest_snapshots.get(msg["id"], {}))
+
+    @staticmethod
+    def _marked_edited_predicate():
+        """Telegram marks a message edited: ``edit_date`` set and ``edit_hide`` not.
+
+        Telegram bumps ``edit_date`` for a reaction-only change and sets
+        ``edit_hide`` to say that edit is not to be shown; NULL (a row from
+        before the flag was kept) reads as shown.
+        """
+        return and_(Message.edit_date.isnot(None), func.coalesce(Message.edit_hide, 0) == 0)
+
+    @classmethod
+    def _edited_predicate(cls):
+        """A message counts as edited when Telegram marks it or the archive kept an
+        earlier version of it. Either alone happens: a message first captured after
+        its edit is marked and has no version, and a late-hydrated empty text keeps
+        a version with no mark. It is the viewer's rule for the pencil in a bubble,
+        so the chat's count, the "Edited only" list and the marked bubbles agree."""
+        kept = exists().where(
+            MessageVersion.chat_id == Message.chat_id,
+            MessageVersion.message_id == Message.id,
+        )
+        return or_(cls._marked_edited_predicate(), kept)
 
     async def get_messages_around(
         self,
@@ -1440,6 +1470,9 @@ class MessageMixin:
                         msg["raw_data"] = {}
 
                 messages.append(msg)
+
+            # The same edit and snapshot facts as a page, so a jump keeps the pencil.
+            await self._attach_history_counts(session, chat_id, messages)
 
             # Enrich with reply texts and reactions
             for msg in messages:
@@ -2523,7 +2556,8 @@ class MessageMixin:
         """Get statistics for a specific chat (message count, media count, total size).
 
         Returns:
-            Dict with keys: messages, deleted_messages, media_files, total_size_bytes, first_message_date, last_message_date
+            Dict with keys: messages, deleted_messages, edited_messages (``_edited_predicate``),
+            media_files, total_size_bytes, first_message_date, last_message_date
         """
         async with self.db_manager.async_session_factory() as session:
             # Message count
@@ -2554,10 +2588,33 @@ class MessageMixin:
             )
             deleted_count = deleted_result.scalar() or 0
 
+            # Edited (_edited_predicate), counted in two cheap parts so the scan
+            # needs no per-row lookup: the rows Telegram marks, plus the few
+            # unmarked rows that have a kept version (read from the versions table).
+            marked_result = await session.execute(
+                select(func.count(Message.id)).where(
+                    and_(Message.chat_id == chat_id, self._marked_edited_predicate())
+                )
+            )
+            unmarked = (
+                select(MessageVersion.message_id)
+                .join(
+                    Message,
+                    and_(Message.chat_id == MessageVersion.chat_id, Message.id == MessageVersion.message_id),
+                )
+                .where(and_(MessageVersion.chat_id == chat_id, ~self._marked_edited_predicate()))
+                .distinct()
+            )
+            unmarked_result = await session.execute(
+                select(func.count()).select_from(unmarked.subquery("unmarked_edits"))
+            )
+            edited_count = int(marked_result.scalar() or 0) + int(unmarked_result.scalar() or 0)
+
             return {
                 "chat_id": chat_id,
                 "messages": int(message_count),
                 "deleted_messages": int(deleted_count),
+                "edited_messages": edited_count,
                 "media_files": int(media_count),
                 "total_size_bytes": int(total_size),
                 "total_size_mb": round(total_size / (1024 * 1024), 2) if total_size else 0,

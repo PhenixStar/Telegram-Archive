@@ -468,6 +468,183 @@
         .deleted-pill-show { font-weight: 600; color: var(--tg-accent); }
         .deleted-pill:hover .deleted-pill-show { text-decoration: underline; }
 
+        /* ===== Edits: the pencil, the peek, the history timeline ===== */
+        :root {
+            --tg-diff-ins-bg: rgba(76, 175, 80, 0.22);
+            --tg-diff-del-bg: rgba(255, 90, 80, 0.16);
+            --tg-diff-del-line: #ff6b5e;
+        }
+        [data-theme^="light"] {
+            --tg-diff-ins-bg: rgba(46, 160, 67, 0.16);
+            --tg-diff-del-bg: rgba(220, 50, 40, 0.10);
+            --tg-diff-del-line: #c62828;
+        }
+        /* The pencil and the number of earlier versions kept, in the time colour.
+           A long press on it peeks, so the system's own long-press menu and text
+           selection stay off it. */
+        .meta-edited {
+            display: inline-flex;
+            align-items: center;
+            gap: 2px;
+            vertical-align: -1px;
+            border-radius: 4px;
+            color: inherit;
+            font-variant-numeric: tabular-nums;
+            -webkit-touch-callout: none;
+            -webkit-user-select: none;
+            user-select: none;
+            cursor: pointer;
+        }
+        .meta-edited svg { width: 11px; height: 11px; flex-shrink: 0; }
+        .meta-edited.is-open, .meta-edited:hover { color: var(--tg-accent); }
+        .meta-edited:focus-visible { outline: 2px solid var(--tg-accent); outline-offset: 2px; }
+        /* "Edited · 08:57" at the head of a bubble in the "Edited only" list. */
+        .edited-head { font-weight: 500; color: var(--tg-accent); }
+        .edited-head svg { display: inline-block; width: 12px; height: 12px; margin-right: 4px; vertical-align: -1.5px; }
+        /* The peek: a popup on the panel colour over the pencil, 320px at most and
+           never wider than the screen; hidden until it is placed. */
+        .edit-peek {
+            position: fixed;
+            z-index: 60;
+            width: max-content;
+            min-width: 200px;
+            max-width: min(320px, calc(100vw - 16px));
+            padding: 8px 12px 4px;
+            border-radius: 12px;
+            border: 1px solid var(--tg-border);
+            background: var(--tg-sidebar);
+            color: var(--tg-text);
+            box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+            text-align: left;
+            visibility: hidden;
+        }
+        .edit-peek.is-placed { visibility: visible; }
+        .edit-peek p { margin: 0; }
+        .edit-peek-head { font-size: 13px; line-height: 18px; font-weight: 600; font-variant-numeric: tabular-nums; }
+        .edit-peek-label { margin-top: 6px !important; font-size: 12px; line-height: 16px; color: var(--tg-muted); }
+        .edit-peek-text {
+            margin-top: 2px !important;
+            font-size: 14px;
+            line-height: 1.35;
+            white-space: pre-wrap;
+            overflow-wrap: anywhere;
+            display: -webkit-box;
+            -webkit-line-clamp: 6;
+            -webkit-box-orient: vertical;
+            overflow: hidden;
+        }
+        .edit-peek-all { display: block; margin-top: 2px; padding: 6px 0; font-size: 13px; font-weight: 600; color: var(--tg-accent); }
+        .edit-peek-all:hover { text-decoration: underline; }
+        /* What an edit changed: added words on a green tint, underlined; removed
+           words struck through in red on a faint red tint. A highlight that wraps
+           keeps its round ends on every line. */
+        .diff-ins, .diff-del {
+            border-radius: 3px;
+            padding: 0 2px;
+            -webkit-box-decoration-break: clone;
+            box-decoration-break: clone;
+        }
+        .diff-ins {
+            background: var(--tg-diff-ins-bg);
+            text-decoration: underline;
+            text-underline-offset: 2px;
+        }
+        .diff-del {
+            color: var(--tg-muted);
+            background: var(--tg-diff-del-bg);
+            text-decoration: line-through;
+            text-decoration-color: var(--tg-diff-del-line);
+            text-decoration-thickness: 1.5px;
+        }
+        /* The timeline: a rail down the left, a dot per version (the current one
+           filled with the accent), and the text on a card under each label. */
+        .version-list { margin: 0; padding: 16px 16px 24px; list-style: none; display: flex; flex-direction: column; }
+        .version-item {
+            position: relative;
+            display: flex;
+            flex-direction: column;
+            align-items: flex-start;
+            gap: 4px;
+            padding: 0 0 18px 26px;
+        }
+        .version-item::before {
+            content: "";
+            position: absolute;
+            left: 5px;
+            top: 5px;
+            width: 10px;
+            height: 10px;
+            border-radius: 50%;
+            background: var(--tg-sidebar);
+            border: 2px solid var(--tg-muted);
+            z-index: 1;
+        }
+        .version-item.is-current::before { background: var(--tg-accent); border-color: var(--tg-accent); }
+        .version-item::after {
+            content: "";
+            position: absolute;
+            left: 11px;
+            top: 12px;
+            bottom: -6px;
+            width: 2px;
+            background: var(--tg-border);
+        }
+        .version-item:last-child::after { display: none; }
+        .version-label {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: baseline;
+            column-gap: 8px;
+            margin: 0;
+            font-size: 13px;
+            line-height: 20px;
+            color: var(--tg-muted);
+        }
+        .version-when { color: var(--tg-text); font-weight: 600; font-variant-numeric: tabular-nums; }
+        .version-bubble {
+            max-width: 100%;
+            padding: 6px 12px;
+            border-radius: 12px;
+            font-size: 14px;
+            line-height: 1.35;
+            color: var(--tg-text);
+            background: var(--tg-hover);
+            overflow-wrap: anywhere;
+        }
+        .version-bubble.is-current { background: color-mix(in srgb, var(--tg-accent) 18%, transparent); }
+        /* The photo or file a version had, when a later edit replaced it. */
+        .version-media { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+        .version-media-thumb { display: block; max-width: 200px; border-radius: 12px; overflow: hidden; background: var(--tg-hover); }
+        .version-media-thumb img { display: block; max-width: 200px; max-height: 200px; object-fit: cover; }
+        .version-media-caption { font-size: 13px; line-height: 18px; color: var(--tg-muted); overflow-wrap: anywhere; }
+        .version-media-caption.is-link { color: var(--tg-accent); }
+        .version-media-caption.is-link:hover { text-decoration: underline; }
+
+        /* ===== Reactions taken back: the chip with no fill and a dashed edge ===== */
+        .reaction-removed-toggle,
+        .reaction-removed {
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            min-height: 28px;
+            padding: 0 8px;
+            border-radius: 9999px;
+            border: 1px dashed color-mix(in srgb, currentColor 55%, transparent);
+            background: none;
+            font-size: 11px;
+            font-variant-numeric: tabular-nums;
+            opacity: 0.85;
+        }
+        .reaction-removed-toggle { cursor: pointer; -webkit-touch-callout: none; }
+        .reaction-removed-toggle[aria-expanded="true"] { border-style: solid; }
+        .reaction-removed-toggle:hover { opacity: 1; }
+        .reaction-removed-toggle:focus-visible { outline: 2px solid var(--tg-accent); outline-offset: 2px; }
+        .reaction-removed-toggle svg { width: 13px; height: 13px; flex-shrink: 0; }
+        .reaction-removed-emoji { font-size: 14px; opacity: 0.55; filter: grayscale(0.5); }
+
+        /* A later state of a poll or link preview (message_snapshots). */
+        .snapshot-note { font-size: 11px; line-height: 16px; text-transform: none; letter-spacing: normal; font-weight: 400; }
+
         /* Sidebar active chat left-border accent */
         .sidebar-chat-active {
             border-left: 3px solid var(--tg-accent);
@@ -1915,6 +2092,22 @@
                         </span>
                     </div>
 
+                    <!-- "Edited only", the same line: the chat's edited messages (marked edited
+                         by Telegram, or with an earlier version kept), newest first. -->
+                    <div v-if="editedOnly" class="flex items-center gap-2.5 min-h-[44px] px-4 border-b"
+                        style="background: var(--tg-sidebar); border-color: var(--tg-border);">
+                        <button type="button" @click="closeEditedOnly" aria-pressed="true" title="Back to the chat"
+                            class="inline-flex items-center gap-1.5 shrink-0 h-[30px] pl-2.5 pr-2 rounded-full text-[13px] font-medium text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-300"
+                            style="background: var(--tg-accent);">
+                            <i class="fas fa-pen text-[11px]" aria-hidden="true"></i>
+                            Edited only
+                            <i class="fas fa-times text-[11px] opacity-85" aria-hidden="true"></i>
+                        </button>
+                        <span class="min-w-0 truncate text-[13px] text-tg-muted" role="status">
+                            {{ loading && messages.length === 0 ? 'Loading…' : (messages.length === 0 ? (messageSearchQuery.trim() ? 'No edited messages match this search' : 'No edited messages in this chat') : (messageSearchQuery.trim() ? 'Edited messages matching this search' : (chatEditedCount != null ? `${chatEditedCount.toLocaleString()} edited ${chatEditedCount === 1 ? 'message' : 'messages'}` : 'Edited messages'))) }}
+                        </span>
+                    </div>
+
                     <!-- Pinned Message Banner (only shown in normal view, not in pinned-only view) -->
                     <!-- Click on message content → scroll to message + cycle to next -->
                     <!-- Click on pin icon (right side) → open pinned messages view -->
@@ -2054,6 +2247,11 @@
                                 class="w-full flex items-center gap-3 px-3 py-2 rounded-lg hover:bg-white/5 text-sm text-gray-300">
                                 <i class="fas fa-trash-alt w-5 text-center text-tg-muted"></i> Deleted messages
                                 <span class="ml-auto text-sm text-tg-muted">{{ chatDeletedCount.toLocaleString() }}</span>
+                            </button>
+                            <button v-if="chatEditedCount > 0" @click="openEditedOnlyFromProfile" title="Show the edited messages"
+                                class="w-full flex items-center gap-3 px-3 py-2 rounded-lg hover:bg-white/5 text-sm text-gray-300">
+                                <i class="fas fa-pen w-5 text-center text-tg-muted"></i> Edited messages
+                                <span class="ml-auto text-sm text-tg-muted">{{ chatEditedCount.toLocaleString() }}</span>
                             </button>
                             <button v-if="selectedChat.username" @click="window.open(`https://t.me/${selectedChat.username}`, '_blank')"
                                 class="w-full flex items-center gap-3 px-3 py-2 rounded-lg hover:bg-white/5 text-sm text-gray-300">
@@ -2271,7 +2469,7 @@
                                     <div v-if="msg.is_deleted" class="deleted-head-row">
                                         <span class="deleted-head-group">
                                             <span class="deleted-head" :title="deletedNoticedTitle(msg)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>{{ deletedHeadText(msg) }}</span>
-                                            <template v-if="deletedOnly">
+                                            <template v-if="deletedOnly || editedOnly">
                                                 <span class="deleted-head-dot" aria-hidden="true">·</span>
                                                 <button type="button" class="deleted-link" @click.stop="showDeletedInChat(msg)">Show in chat</button>
                                             </template>
@@ -2279,6 +2477,15 @@
                                                 <span class="deleted-head-dot" aria-hidden="true">·</span>
                                                 <button type="button" class="deleted-link" aria-expanded="true" @click.stop="foldDeletedMessage(msg)">Hide</button>
                                             </template>
+                                        </span>
+                                    </div>
+                                    <!-- In the "Edited only" list: "Edited · 08:57", when the last edit
+                                         was, and the way to the message among its neighbours. -->
+                                    <div v-else-if="editedOnly" class="deleted-head-row">
+                                        <span class="deleted-head-group">
+                                            <span class="edited-head"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>{{ editedHeadText(msg) }}</span>
+                                            <span class="deleted-head-dot" aria-hidden="true">·</span>
+                                            <button type="button" class="deleted-link" @click.stop="showDeletedInChat(msg)">Show in chat</button>
                                         </span>
                                     </div>
 
@@ -2302,13 +2509,16 @@
                                         <div v-if="getForwardMeta(msg)" class="truncate opacity-60 mt-0.5">{{ getForwardMeta(msg) }}</div>
                                     </div>
 
-                                    <!-- Polls: v6.0.0 - detected by presence of raw_data.poll -->
-                                    <div v-if="msg.raw_data?.poll"
+                                    <!-- Polls: v6.0.0 - detected by presence of raw_data.poll. It shows
+                                         the newest state the archive kept (currentPoll: message_snapshots
+                                         over the first capture); a quiet "updated" with when the
+                                         archive saw it follows the kind when that differs. -->
+                                    <div v-if="currentPoll(msg)"
                                         class="mb-2 w-full max-w-sm bg-black/20 rounded-lg p-3">
-                                        <div class="font-bold text-sm mb-3">{{ msg.raw_data.poll.question }}</div>
+                                        <div class="font-bold text-sm mb-3">{{ currentPoll(msg).question }}</div>
 
                                         <div class="space-y-2">
-                                            <div v-for="answer in msg.raw_data.poll.answers" :key="answer.option"
+                                            <div v-for="answer in (currentPoll(msg).answers || [])" :key="answer.option"
                                                 class="relative group">
                                                 <!-- Use a wrapper for the bar to show visual progress behind text -->
                                                 <div
@@ -2324,7 +2534,7 @@
                                                     <div
                                                         class="relative z-10 flex justify-between items-center px-3 py-2">
                                                         <span class="text-sm truncate mr-2">{{ answer.text }}</span>
-                                                        <span v-if="msg.raw_data.poll.results"
+                                                        <span v-if="currentPoll(msg).results"
                                                             class="text-xs font-bold shrink-0">
                                                             {{ getPollPercentage(msg, answer) }}%
                                                         </span>
@@ -2335,9 +2545,10 @@
 
                                         <div
                                             class="mt-3 flex justify-between items-center text-[10px] opacity-60 uppercase tracking-wider font-semibold">
-                                            <span>{{ msg.raw_data.poll.quiz ? 'Quiz' : 'Poll' }}</span>
-                                            <span v-if="msg.raw_data.poll.results">
-                                                {{ msg.raw_data.poll.results.total_voters }} votes
+                                            <span>{{ pollKindLabel(currentPoll(msg)) }}<span v-if="snapshotNote(msg, 'poll')"
+                                                class="snapshot-note" :title="snapshotTitle(msg, 'poll')"> · {{ snapshotNote(msg, 'poll') }}</span></span>
+                                            <span v-if="currentPoll(msg).results">
+                                                {{ currentPoll(msg).results.total_voters }} {{ currentPoll(msg).results.total_voters === 1 ? 'vote' : 'votes' }}
                                             </span>
                                         </div>
                                     </div>
@@ -2662,6 +2873,7 @@
                                                 <div class="text-[10px] font-medium truncate" style="color: var(--tg-accent);">{{ getLinkPreview(msg).site_name }}</div>
                                                 <div class="text-xs font-semibold truncate mt-0.5" style="color: var(--tg-text);">{{ getLinkPreview(msg).title }}</div>
                                                 <div v-if="getLinkPreview(msg).description" class="text-[11px] mt-0.5 line-clamp-2" style="color: var(--tg-muted);">{{ getLinkPreview(msg).description }}</div>
+                                                <div v-if="snapshotNote(msg, 'preview')" class="snapshot-note mt-0.5" style="color: var(--tg-muted);" :title="snapshotTitle(msg, 'preview')">{{ snapshotNote(msg, 'preview') }}</div>
                                             </div>
                                             <div v-if="getLinkPreview(msg).photo_url" class="w-16 h-16 shrink-0">
                                                 <img :src="getLinkPreview(msg).photo_url" class="w-full h-full object-cover" loading="lazy" @error="$event.target.parentElement.style.display='none'">
@@ -2694,31 +2906,71 @@
                                         <div style="color: var(--tg-muted);">{{ msg.ai_comment }}</div>
                                     </div>
 
-                                    <!-- Reactions -->
-                                    <div v-if="msg.reactions && msg.reactions.length > 0" class="mt-2 flex flex-wrap gap-1.5">
-                                        <div v-for="reaction in msg.reactions" :key="reaction.emoji"
+                                    <!-- Reactions. The ones taken back follow the live ones as one
+                                         quiet chip (no fill, a dashed edge): an undo arrow and how
+                                         many went. It is a button that shows them, each with how
+                                         many went ("2 of 7" for a partial drop), when the archive
+                                         noticed, and when an emoji taken back came back. -->
+                                    <div v-if="hasReactionRow(msg)" class="mt-2 flex flex-wrap items-center gap-1.5">
+                                        <div v-for="reaction in (msg.reactions || [])" :key="reaction.emoji"
                                             class="inline-flex items-center gap-1 px-2 py-1 rounded-full transition"
                                             :style="isOwnMessage(msg) ? { background: 'rgba(255,255,255,0.12)' } : { background: 'rgba(0,0,0,0.2)' }"
                                             :title="reaction.count > 1 ? `${reaction.count} reactions` : '1 reaction'">
                                             <span class="text-sm" v-html="reactionEmojiHtml(reaction.emoji)"></span>
                                             <span v-if="reaction.count > 1" class="text-[11px] font-medium opacity-80">{{ reaction.count }}</span>
                                         </div>
+                                        <button v-if="removedReactions(msg).length > 0" type="button"
+                                            class="reaction-removed-toggle"
+                                            @click.stop="toggleRemovedReactions(msg)"
+                                            :aria-expanded="isRemovedReactionsOpen(msg) ? 'true' : 'false'"
+                                            :aria-controls="isRemovedReactionsOpen(msg) ? `removed-reactions-${msg.id}` : null"
+                                            :aria-label="removedReactionsLabel(msg)"
+                                            :title="removedReactionsLabel(msg)">
+                                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>
+                                            <span>{{ formatCount(removedReactionCount(msg)) }}</span>
+                                        </button>
+                                        <span v-if="removedReactions(msg).length > 0 && isRemovedReactionsOpen(msg)"
+                                            :id="`removed-reactions-${msg.id}`" class="contents"
+                                            role="group" aria-label="Reactions taken back">
+                                            <span v-for="removed in removedReactions(msg)" :key="removed.emoji"
+                                                class="reaction-removed" :title="removedReactionTitle(removed)">
+                                                <span class="reaction-removed-emoji" aria-hidden="true">{{ formatReactionEmoji(removed.emoji) }}</span>
+                                                <span class="sr-only">{{ removedReactionTitle(removed) }}</span>
+                                                <span aria-hidden="true">{{ removedReactionText(msg, removed) }}</span>
+                                            </span>
+                                        </span>
                                     </div>
 
                                     <!-- Inline timestamp (Telegram-style: floats inside bubble) -->
                                     <span class="message-time-inline text-[10px] float-right relative ml-2"
                                         :style="{ color: isOwnMessage(msg) ? 'rgba(255,255,255,0.6)' : 'var(--tg-muted)', marginTop: '4px', marginBottom: '-4px' }">
-                                        <button v-if="Number(msg.version_count) > 0"
+                                        <!-- An edit: a pencil with the number of earlier versions the
+                                             archive kept (none when Telegram marks it edited and no
+                                             earlier text was seen; none at all for a hidden,
+                                             reaction-only edit). Hover, keyboard focus or a long press
+                                             peeks at the text before the last edit; a click opens the
+                                             history. Its name says when the last edit was, so the time
+                                             beside it reads as the send time. -->
+                                        <button v-if="isEditedMessage(msg)"
                                             type="button"
-                                            @click.stop="toggleMessageVersions(msg)"
-                                            class="mr-0.5 hover:text-blue-300 transition-colors"
-                                            :class="{ 'text-blue-300': isVersionsPanelOpenFor(msg) }"
-                                            :aria-expanded="isVersionsPanelOpenFor(msg)"
-                                            :title="formatMetadataTimestampTitle('Edited', msg.edit_date)">
-                                            edited({{ msg.version_count }})
+                                            @click.stop="onEditMarkClick(msg)"
+                                            @pointerenter="onEditMarkPointerEnter(msg, $event)"
+                                            @pointerleave="onEditMarkPointerLeave($event)"
+                                            @pointerdown="onEditMarkPointerDown(msg, $event)"
+                                            @pointermove="onEditMarkPointerMove($event)"
+                                            @pointerup="cancelEditLongPress"
+                                            @pointercancel="cancelEditLongPress"
+                                            @contextmenu="onEditMarkContextMenu($event)"
+                                            @focus="onEditMarkFocus(msg, $event)"
+                                            @blur="onEditMarkBlur($event)"
+                                            class="meta-edited mr-1"
+                                            :class="{ 'is-open': isVersionsPanelOpenFor(msg) }"
+                                            :aria-label="editedLabel(msg)"
+                                            aria-haspopup="dialog"
+                                            :aria-expanded="isVersionsPanelOpenFor(msg) ? 'true' : 'false'"
+                                            :aria-describedby="isEditPeekFor(msg) ? 'edit-peek-desc' : null">
+                                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg><span v-if="editedCount(msg) > 0" class="meta-edited-count">{{ formatCount(editedCount(msg)) }}</span>
                                         </button>
-                                        <span v-else-if="msg.edit_date" class="mr-0.5"
-                                            :title="formatMetadataTimestampTitle('Edited', msg.edit_date)">edited</span>
                                         {{ formatTime(msg.date) }}
                                     </span>
                                 </div>
@@ -3045,6 +3297,11 @@
                                 <i class="fas fa-trash-alt w-5 text-center text-tg-muted"></i> Deleted messages
                                 <span class="ml-auto text-sm text-tg-muted">{{ chatDeletedCount.toLocaleString() }}</span>
                             </button>
+                            <button v-if="chatEditedCount > 0" @click="openEditedOnlyFromProfile" title="Show the edited messages"
+                                class="w-full flex items-center gap-3 px-3 py-2 rounded-lg hover:bg-white/5 text-sm text-gray-300">
+                                <i class="fas fa-pen w-5 text-center text-tg-muted"></i> Edited messages
+                                <span class="ml-auto text-sm text-tg-muted">{{ chatEditedCount.toLocaleString() }}</span>
+                            </button>
                             <button v-if="selectedChat.username" @click="window.open(`https://t.me/${selectedChat.username}`, '_blank')"
                                 class="w-full flex items-center gap-3 px-3 py-2 rounded-lg hover:bg-white/5 text-sm text-gray-300">
                                 <i class="fab fa-telegram w-5 text-center text-tg-muted"></i> Open in Telegram
@@ -3221,35 +3478,43 @@
             </div>
         </div>
 
-        <!-- Message Versions Drawer -->
+        <!-- Message Versions Drawer: the edit history as a timeline, oldest first.
+             "08:52 Sent", "08:54 Edit 1 · 2 min later", "08:57 Edit 2, current", each
+             text on a card with its own formatting, what its edit added underlined
+             and what it removed struck through, and the photo or file a later edit
+             replaced (an earlier photo opens in a new tab). "At least N edits" when
+             the archive may have missed some (versionHistoryShape). Focus moves to
+             Close on open and back to the pencil on close; Escape closes. -->
         <div v-if="versionsMessage"
             class="fixed inset-0 z-50 bg-black/70 flex justify-end"
             @click.self="closeVersionsPanel">
-            <aside role="dialog" aria-modal="true" aria-label="Message versions" class="h-full w-full sm:max-w-lg bg-tg-sidebar border-l border-gray-700 shadow-2xl flex flex-col">
+            <aside role="dialog" aria-modal="true" aria-labelledby="versions-title" class="h-full w-full sm:max-w-lg bg-tg-sidebar border-l border-gray-700 shadow-2xl flex flex-col">
                 <header class="shrink-0 border-b border-gray-700 px-4 py-3">
                     <div class="flex items-start justify-between gap-3">
                         <div class="min-w-0">
-                            <h3 class="text-base font-semibold text-white">Versions</h3>
-                            <div class="mt-1 text-xs text-tg-muted truncate">
-                                {{ formatDateFull(versionsMessage.date) }} {{ formatTime(versionsMessage.date) }}
-                            </div>
+                            <h3 id="versions-title" class="text-base font-semibold text-white">Edit history</h3>
+                            <div class="mt-1 text-xs text-tg-muted truncate">{{ versionsSubtitle }}</div>
                         </div>
                         <button ref="versionsCloseBtn" @click="closeVersionsPanel"
                             class="text-gray-400 hover:text-white transition p-1"
-                            title="Close">
+                            aria-label="Close the edit history" title="Close">
                             <i class="fa-solid fa-xmark text-lg"></i>
                         </button>
                     </div>
                 </header>
+                <!-- The key to the marks, once, under the header. -->
+                <p v-if="versionsHaveDiff" class="version-key shrink-0 px-4 py-2 text-xs text-tg-muted border-b border-gray-700">
+                    <span class="diff-ins">Underlined</span> was added, <span class="diff-del">struck through</span> was removed.
+                </p>
 
-                <div class="flex-1 overflow-y-auto p-4 space-y-4">
-                    <div v-if="isMessageVersionsLoading(versionsMessage)" role="status" aria-live="polite" class="flex items-center gap-2 text-sm text-tg-muted">
+                <div class="flex-1 overflow-y-auto">
+                    <div v-if="isMessageVersionsLoading(versionsMessage)" role="status" aria-live="polite" class="flex items-center gap-2 text-sm text-tg-muted p-4">
                         <div class="loading-spinner"></div>
-                        <span>Loading versions...</span>
+                        <span>Loading the edit history...</span>
                     </div>
 
                     <div v-else-if="getMessageVersionsError(versionsMessage)"
-                        class="rounded-md border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-200">
+                        class="m-4 rounded-md border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-200">
                         <div class="mb-3">{{ getMessageVersionsError(versionsMessage) }}</div>
                         <button @click="reloadMessageVersions(versionsMessage)"
                             class="inline-flex items-center gap-2 rounded bg-red-500/20 px-3 py-1.5 text-xs text-red-100 hover:bg-red-500/30">
@@ -3259,30 +3524,64 @@
                     </div>
 
                     <div v-else-if="getMessageVersions(versionsMessage).length === 0"
-                        class="rounded-md border border-white/10 bg-black/20 p-4 text-sm text-tg-muted">
-                        No previous versions retained
+                        class="m-4 rounded-md border border-white/10 bg-black/20 p-4 text-sm text-tg-muted">
+                        The archive did not see an earlier version.
                     </div>
 
-                    <div v-else class="space-y-3">
-                        <div class="flex items-center justify-between gap-3 text-xs text-tg-muted">
-                            <span>{{ getMessageVersions(versionsMessage).length }} previous versions</span>
-                            <span v-if="getMessageVersions(versionsMessage).length === 100">Showing the latest 100</span>
-                        </div>
-
-                        <article v-for="(entry, idx) in getMessageVersions(versionsMessage)"
-                            :key="`${entry.message_id || versionsMessage.id}:${entry.date || idx}:${idx}`"
-                            class="rounded-md border border-white/10 bg-black/20 p-3">
-                            <div class="mb-3 text-xs text-tg-muted">
-                                as of {{ formatMessageVersionDate(entry.date) }}
+                    <ol v-else class="version-list">
+                        <li v-if="getMessageVersions(versionsMessage).length >= 100" class="version-item">
+                            <span class="version-label">Showing the latest 100</span>
+                        </li>
+                        <li v-for="entry in versionEntries" :key="entry.key"
+                            class="version-item" :class="{ 'is-current': entry.current }">
+                            <p class="version-label"><span v-if="entry.when" class="version-when">{{ entry.when }}</span><span>{{ entry.what }}<template v-if="entry.gap"> · {{ entry.gap }}</template><template v-if="entry.formattingOnly"> · formatting only</template><template v-if="entry.parts === null"> · changes not marked, long text</template></span></p>
+                            <!-- The photo or file this version had, when a later edit replaced it,
+                                 and on the current entry the one that replaced it. -->
+                            <div v-for="media in entry.media" :key="media.key" class="version-media">
+                                <a v-if="media.isPhoto" :href="media.url" target="_blank" rel="noopener" class="version-media-thumb">
+                                    <img :src="media.url" :alt="media.label" loading="lazy">
+                                </a>
+                                <span class="inline-flex items-center gap-2">
+                                    <a v-if="media.url" :href="media.url" target="_blank" rel="noopener" class="version-media-caption is-link">{{ media.label }}</a>
+                                    <span v-else class="version-media-caption">{{ media.label }}</span>
+                                    <a v-if="media.url && !noDownload" :href="media.downloadUrl" download class="version-media-caption is-link" :aria-label="`Download ${media.label}`" title="Download"><i class="fas fa-download" aria-hidden="true"></i></a>
+                                </span>
                             </div>
-
-                            <div class="max-h-64 overflow-y-auto whitespace-pre-wrap break-words rounded bg-gray-950/60 p-2 text-sm text-gray-100">
-                                {{ entry.text || '' }}
+                            <!-- entry.html comes from versionHtml: the bubble's escape-first renderer. -->
+                            <div v-if="!entry.mediaOnly" class="version-bubble whitespace-pre-wrap break-words" :class="{ 'is-current': entry.current }" dir="auto"
+                                @click="handleSpoilerActivate($event)" @keydown="handleSpoilerActivate($event)">
+                                <span v-if="entry.html" v-html="entry.html"></span>
+                                <span v-else class="text-tg-muted">No text</span>
                             </div>
-                        </article>
-                    </div>
+                        </li>
+                    </ol>
                 </div>
             </aside>
+        </div>
+
+        <!-- The peek (hover, keyboard focus or a long press on the pencil): when the
+             last edit was, the text before it with what that edit removed struck
+             through, and "See all N versions". Fixed to the viewport above the pencil
+             (below when there is no room) and kept inside the screen. It never takes
+             focus: a keyboard opens the history from the pencil itself. -->
+        <div v-if="editPeek" ref="editPeekEl" class="edit-peek" role="tooltip" id="edit-peek"
+            :class="{ 'is-placed': editPeekPos.placed }"
+            :style="{ top: editPeekPos.top + 'px', left: editPeekPos.left + 'px' }"
+            @pointerenter="cancelEditPeekClose" @pointerleave="onEditMarkPointerLeave($event)">
+            <div id="edit-peek-desc">
+                <p class="edit-peek-head">{{ editedLabel(editPeek.msg) }}</p>
+                <template v-if="editedCount(editPeek.msg) > 0">
+                    <p v-if="isMessageVersionsLoading(editPeek.msg)" class="edit-peek-label">Loading the earlier text</p>
+                    <p v-else-if="getMessageVersionsError(editPeek.msg)" class="edit-peek-label">Could not load the earlier text</p>
+                    <template v-else-if="editPeekBefore">
+                        <p class="edit-peek-label">{{ editPeekBefore.label }}</p>
+                        <p class="edit-peek-text" dir="auto"><template v-if="editPeekBefore.parts"><span v-for="(part, i) in editPeekBefore.parts" :key="i"
+                            :class="part.kind === 'del' ? 'diff-del' : null">{{ part.text }}</span></template><template v-else-if="editPeekBefore.text">{{ editPeekBefore.text }}</template><span v-else class="edit-peek-label">No text</span></p>
+                    </template>
+                </template>
+            </div>
+            <button v-if="editedCount(editPeek.msg) > 0" type="button" tabindex="-1" class="edit-peek-all"
+                @click.stop="openVersionsFromPeek">See all {{ editPeekVersionCount }} versions</button>
         </div>
 
         <!-- Tag view: #hashtag / $cashtag click-through (official-app tab structure) -->
@@ -4873,6 +5172,12 @@
                 // The chat's "Deleted only" list, opened from the profile panel: only the
                 // chat's kept deletions, newest first; the search text narrows them.
                 const deletedOnly = ref(false)
+                // Its "Edited only" twin: the chat's edited messages, the same way. The
+                // two modes never hold at once.
+                const editedOnly = ref(false)
+                // The messages whose reactions taken back the reader opened, for this
+                // session: "chatId:messageId" keys.
+                const openRemovedReactions = ref({})
                 // The deleted messages the reader opened with Show, for this session:
                 // "chatId:messageId" keys. A deleted message stays folded to one line
                 // until it is opened here, reached by a jump, or found by a search.
@@ -6743,6 +7048,7 @@
                     hasMore.value = true
                     messageSearchQuery.value = ''
                     deletedOnly.value = false
+                    editedOnly.value = false
                     chatStats.value = null
                     pinnedMessages.value = []
                     currentPinnedIndex.value = 0
@@ -7274,7 +7580,7 @@
                         case 'new_message':
                             // Add to messages if we're viewing that chat/topic (deduplicate by ID)
                             if (selectedChat.value?.id === data.chat_id && data.message?.id != null
-                                && !deletedOnly.value && messageBelongsToCurrentTopic(data.message)) {
+                                && !deletedOnly.value && !editedOnly.value && messageBelongsToCurrentTopic(data.message)) {
                                 if (!messages.value.some(m => m.id === data.message.id)) {
                                     // Decide before the push whether the user is reading the latest.
                                     const shouldStickToBottom = isNearMessageBottom(messagesContainer.value)
@@ -7305,11 +7611,34 @@
                                 const previousText = editMsg.text
                                 editMsg.text = data.new_text
                                 editMsg.edit_date = data.edit_date
-                                if (previousText !== data.new_text) {
+                                if ('edit_hide' in data) editMsg.edit_hide = data.edit_hide ? 1 : 0
+                                // The bubble draws raw_data.raw_text with raw_data.entities; the
+                                // old formatting points into the old text, so it goes, and the
+                                // frame's new formatting (when it carries one) comes with the
+                                // new text.
+                                const raw = (editMsg.raw_data && typeof editMsg.raw_data === 'object') ? editMsg.raw_data : {}
+                                const nextRaw = { ...raw }
+                                if (Array.isArray(data.entities) && data.entities.length && typeof data.new_text === 'string') {
+                                    nextRaw.entities = data.entities
+                                    nextRaw.raw_text = data.new_text
+                                } else if (previousText !== data.new_text || 'entities' in data) {
+                                    delete nextRaw.entities
+                                    delete nextRaw.raw_text
+                                }
+                                editMsg.raw_data = nextRaw
+                                // The edit replaced the photo or file: the frame carries the
+                                // message's current media. No key: the media did not change.
+                                if (data.media && typeof data.media === 'object') {
+                                    editMsg.media = { ...data.media }
+                                }
+                                // An applied edit keeps the version it replaced: a new text,
+                                // new formatting, or new media.
+                                if (previousText !== data.new_text || 'entities' in data || data.media) {
                                     editMsg.version_count = (Number(editMsg.version_count) || 0) + 1
                                 }
                                 clearMessageVersionsCache(editMsg)
-                                if (isVersionsPanelOpenFor(editMsg)) {
+                                // An open history or peek reads the new versions at once.
+                                if (isVersionsPanelOpenFor(editMsg) || isEditPeekFor(editMsg)) {
                                     loadMessageVersions(editMsg)
                                 }
                             }
@@ -8061,6 +8390,7 @@
                     pendingTargetMsgId.value = null
                     messageSearchQuery.value = ''
                     deletedOnly.value = false
+                    editedOnly.value = false
                     clearTimeout(_scrollUpTimer); _scrollUpTimer = null; scrollNavState.value = 'hidden'
                     showAdvancedSearch.value = false
                     searchDateFrom.value = ''
@@ -8173,8 +8503,9 @@
                 // Check for new messages and deletions
                 let isRefreshing = false
                 const checkForNewMessages = async () => {
-                    // The "Deleted only" list is not the live tail: a refresh would mix newest rows into it.
-                    if (!selectedChat.value || isRefreshing || deletedOnly.value) return
+                    // The "Deleted only" and "Edited only" lists are not the live tail: a refresh
+                    // would mix newest rows into them.
+                    if (!selectedChat.value || isRefreshing || deletedOnly.value || editedOnly.value) return
 
                     isRefreshing = true
                     const myVersion = chatVersion
@@ -8274,7 +8605,7 @@
 
                         // Use cursor-based pagination (faster) instead of offset
                         // Skip cursor when searching or date-filtering (use offset instead)
-                        if (messages.value.length > 0 && !messageSearchQuery.value && !hasDateFilter && !deletedOnly.value) {
+                        if (messages.value.length > 0 && !messageSearchQuery.value && !hasDateFilter && !deletedOnly.value && !editedOnly.value) {
                             // Find the oldest message (messages are sorted newest first)
                             const oldestMsg = messages.value.reduce((oldest, msg) => {
                                 const msgDate = new Date(msg.date)
@@ -8290,8 +8621,8 @@
                             }
                         }
 
-                        if (messageSearchQuery.value || hasDateFilter || deletedOnly.value) {
-                            // Search + date range + deleted-only use offset pagination
+                        if (messageSearchQuery.value || hasDateFilter || deletedOnly.value || editedOnly.value) {
+                            // Search + date range + deleted-only + edited-only use offset pagination
                             const offset = page.value * limit
                             url = `/api/chats/${selectedChat.value.id}/messages?limit=${limit}&offset=${offset}`
                             if (messageSearchQuery.value) {
@@ -8299,6 +8630,8 @@
                             }
                             // "Deleted only": the chat's kept deletions, with or without text.
                             if (deletedOnly.value) url += '&deleted_only=true'
+                            // "Edited only": the chat's edited messages, the same way.
+                            if (editedOnly.value) url += '&edited_only=true'
                             if (searchDateFrom.value) {
                                 url += `&date_from=${encodeURIComponent(searchDateFrom.value + 'T00:00:00')}`
                             }
@@ -9036,7 +9369,9 @@
                     let preview = null
                     try {
                         const raw = typeof msg.raw_data === 'string' ? JSON.parse(msg.raw_data) : msg.raw_data
-                        const wp = raw?.web_page || raw?.webpage || raw?.media?.webpage
+                        // The card as the archive last saw it: a later state kept in
+                        // message_snapshots wins over the first capture in raw_data.
+                        const wp = currentPreviewData(msg) || raw?.web_page || raw?.webpage || raw?.media?.webpage
                         if (wp && (wp.title || wp.site_name)) {
                             preview = {
                                 url: wp.url || '',
@@ -9412,7 +9747,8 @@
                 }
 
                 const getPollPercentage = (msg, answer) => {
-                    const results = msg.raw_data?.poll?.results
+                    // The newest kept state (currentPoll), not only the first capture.
+                    const results = currentPoll(msg)?.results
                     if (!results || !results.total_voters) return 0
 
                     const res = results.results?.find(r => r.option === answer.option)
@@ -9525,6 +9861,167 @@
                     }
                 }
 
+                // ---- "Edited only": the chat's edited messages, the "Deleted only" way ----
+                // The count in the profile panel's "Edited messages" entry, from the chat's figures.
+                const chatEditedCount = computed(() => {
+                    const count = chatStats.value?.edited_messages
+                    return count == null ? null : Number(count) || 0
+                })
+                const openEditedOnly = async () => {
+                    if (!selectedChat.value || editedOnly.value) return
+                    if (showPinnedOnly.value) closePinnedView()
+                    deletedOnly.value = false
+                    editedOnly.value = true
+                    await reloadMessageList()
+                }
+                const openEditedOnlyFromProfile = () => {
+                    showProfilePanel.value = false
+                    openEditedOnly()
+                }
+                const closeEditedOnly = async () => {
+                    editedOnly.value = false
+                    await reloadMessageList()
+                    if (!messageSearchQuery.value.trim()) scrollToBottom(true)
+                }
+
+                // ---- The pencil in the time row ----
+                // A message counts as edited when Telegram marks it or the archive kept an
+                // earlier version, the same rule as the server's edited_only filter and the
+                // chat's count. Telegram marks it with edit_date, unless edit_hide says the
+                // edit is not to be shown: Telegram bumps edit_date when only the reactions
+                // change.
+                const editedCount = (msg) => Number(msg?.version_count) || 0
+                const shownEditDate = (msg) => (msg?.edit_date && !Number(msg?.edit_hide) ? msg.edit_date : null)
+                const isEditedMessage = (msg) => !!shownEditDate(msg) || editedCount(msg) > 0
+                // When the last edit was, by Telegram's clock, against the send day.
+                const editedMoment = (msg) => {
+                    const editDate = shownEditDate(msg)
+                    if (!editDate) return null
+                    const at = moment.utc(editDate).tz(viewerTimezone.value)
+                    if (!at.isValid()) return null
+                    const sent = moment.utc(msg.date).tz(viewerTimezone.value)
+                    return { at, sameDay: at.isSame(sent, 'day'), sameYear: at.isSame(sent, 'year') }
+                }
+                // "at 08:57" on the send day, "on Sep 30 at 08:57" later (with the year
+                // when that differs too). Empty when Telegram gave no time.
+                const editedWhen = (msg) => {
+                    const edit = editedMoment(msg)
+                    if (!edit) return ''
+                    if (edit.sameDay) return `at ${edit.at.format('HH:mm')}`
+                    return `on ${edit.at.format(edit.sameYear ? 'MMM D' : 'MMM D, YYYY')} at ${edit.at.format('HH:mm')}`
+                }
+                // The pencil's name and the peek's first line: "Edited at 08:57, 2 earlier
+                // versions kept", so the time beside it reads as the send time it is.
+                const editedLabel = (msg) => {
+                    const when = editedWhen(msg)
+                    const head = when ? `Edited ${when}` : 'Edited'
+                    const kept = editedCount(msg)
+                    if (kept > 0) return `${head}, ${kept} earlier ${kept === 1 ? 'version' : 'versions'} kept`
+                    return `${head}. The archive did not see the earlier text`
+                }
+                // "Edited · 08:57" at the head of a bubble in the "Edited only" list.
+                const editedHeadText = (msg) => {
+                    const edit = editedMoment(msg)
+                    if (!edit) return 'Edited'
+                    if (edit.sameDay) return `Edited · ${edit.at.format('HH:mm')}`
+                    return `Edited · ${edit.at.format(edit.sameYear ? 'MMM D, HH:mm' : 'MMM D, YYYY, HH:mm')}`
+                }
+
+                // When the archive noticed a change (a reaction taken back, a later poll
+                // or preview state): "21:59" on the send day, "Sep 29, 21:59" later, with
+                // the year when that differs too. Empty when there is no time.
+                const noticedStamp = (sentIso, noticedIso) => {
+                    if (!noticedIso) return ''
+                    const noticed = moment.utc(noticedIso).tz(viewerTimezone.value)
+                    if (!noticed.isValid()) return ''
+                    const sent = moment.utc(sentIso).tz(viewerTimezone.value)
+                    if (noticed.isSame(sent, 'day')) return noticed.format('HH:mm')
+                    return noticed.format(noticed.isSame(sent, 'year') ? 'MMM D, HH:mm' : 'MMM D, YYYY, HH:mm')
+                }
+                const fullStamp = (iso) => (iso && moment.utc(iso).isValid() ? `${formatDateFull(iso)} at ${formatTime(iso)}` : '')
+                const formatCount = (n) => (Number(n) || 0).toLocaleString()
+
+                // ---- Reactions taken back (removed_reactions, newest first) ----
+                // One entry per emoji with its latest drop: count is how many went,
+                // count_before the count before it (higher for a partial drop: "2 of 7"),
+                // removed_at when the archive noticed, back_at when an emoji taken back to
+                // zero was seen again. Telegram does not say who reacted, so neither does
+                // the archive.
+                const removedReactions = (msg) => (Array.isArray(msg?.removed_reactions) ? msg.removed_reactions : [])
+                const hasReactionRow = (msg) => (msg?.reactions?.length || 0) > 0 || removedReactions(msg).length > 0
+                const removedReactionCount = (msg) => removedReactions(msg).reduce((sum, r) => sum + (Number(r.count) || 1), 0)
+                const removedReactionsLabel = (msg) => {
+                    const count = removedReactionCount(msg)
+                    return count === 1 ? '1 reaction taken back' : `${formatCount(count)} reactions taken back`
+                }
+                const removedReactionsKey = (msg) => `${msg.chat_id ?? selectedChat.value?.id}:${msg.id}`
+                const isRemovedReactionsOpen = (msg) => !!openRemovedReactions.value[removedReactionsKey(msg)]
+                const toggleRemovedReactions = (msg) => {
+                    const key = removedReactionsKey(msg)
+                    const next = { ...openRemovedReactions.value }
+                    if (next[key]) delete next[key]
+                    else next[key] = true
+                    openRemovedReactions.value = next
+                }
+                // A partial drop: fewer went than the emoji had before.
+                const removedReactionBefore = (removed) => {
+                    const before = Number(removed.count_before)
+                    const count = Number(removed.count) || 1
+                    return before > count ? before : null
+                }
+                // One chip of the open list: "3 · 21:59", a partial drop "2 of 7 · 11:14",
+                // and an emoji that came back adds ", back 11:12".
+                const removedReactionText = (msg, removed) => {
+                    const before = removedReactionBefore(removed)
+                    const count = formatCount(Number(removed.count) || 1) + (before ? ` of ${formatCount(before)}` : '')
+                    const stamp = noticedStamp(msg.date, removed.removed_at)
+                    const back = removed.back_at ? noticedStamp(removed.removed_at || msg.date, removed.back_at) : ''
+                    const when = [stamp, back ? `back ${back}` : ''].filter(Boolean).join(', ')
+                    return when ? `${count} · ${when}` : count
+                }
+                // Its tooltip and spoken name.
+                const removedReactionTitle = (removed) => {
+                    const before = removedReactionBefore(removed)
+                    const amount = formatCount(Number(removed.count) || 1) + (before ? ` of ${formatCount(before)}` : '')
+                    const noticed = removed.removed_at ? ` The archive noticed on ${fullStamp(removed.removed_at)}.` : ''
+                    const back = removed.back_at ? ` It came back on ${fullStamp(removed.back_at)}.` : ''
+                    return `${formatReactionEmoji(removed.emoji)} ${amount}, taken back.${noticed}${back}`
+                }
+
+                // ---- Polls and link previews as the archive last saw them ----
+                // The newest message_snapshots state over the first capture in raw_data (a
+                // poll state can hold the results alone). Null when there is none.
+                const currentPoll = (msg) => {
+                    const first = msg?.raw_data?.poll
+                    const newest = msg?.snapshots?.poll?.payload
+                    if (!newest || typeof newest !== 'object') return first || null
+                    return first ? { ...first, ...newest } : newest
+                }
+                const currentPreviewData = (msg) => {
+                    const newest = msg?.snapshots?.preview?.payload
+                    return newest && typeof newest === 'object' ? newest : null
+                }
+                // "updated 10:12" when the newest state differs from the first capture.
+                const snapshotNote = (msg, kind) => {
+                    const snapshot = msg?.snapshots?.[kind]
+                    if (!snapshot?.differs_from_first) return ''
+                    const stamp = noticedStamp(msg.date, snapshot.observed_at)
+                    return stamp ? `updated ${stamp}` : 'updated'
+                }
+                const snapshotTitle = (msg, kind) => {
+                    const snapshot = msg?.snapshots?.[kind]
+                    if (!snapshot?.differs_from_first) return ''
+                    const what = kind === 'poll' ? 'These results' : 'This preview'
+                    const when = fullStamp(snapshot.observed_at)
+                    const seen = when ? ` as the archive saw it on ${when}` : ''
+                    return `${what}${seen}. The first capture is kept and differs.`
+                }
+                // "Final results" for a closed poll, as in Telegram.
+                const pollKindLabel = (poll) => {
+                    if (poll?.closed) return 'Final results'
+                    return poll?.quiz ? 'Quiz' : 'Poll'
+                }
+
                 const toggleMessageVersions = async (msg) => {
                     const key = messageVersionsKey(msg)
                     if (versionsMessage.value && messageVersionsKey(versionsMessage.value) === key) {
@@ -9532,17 +10029,28 @@
                         return
                     }
 
+                    closeEditPeek()
+                    // Another message's history, open already, hands over its trigger.
+                    if (!versionsMessage.value) {
+                        versionsTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : null
+                        document.addEventListener('keydown', handleVersionsKeydown)
+                    }
                     versionsMessage.value = msg
-                    document.addEventListener('keydown', handleVersionsKeydown)
                     nextTick(() => versionsCloseBtn.value?.focus())
                     if (!messageVersionsByMessage.value[key] && !messageVersionsLoading.value[key]) {
                         await loadMessageVersions(msg)
                     }
                 }
 
-                const closeVersionsPanel = () => {
+                // Focus goes back to the control that opened the history (the bubble's
+                // pencil), unless the panel closes because the chat changed under it.
+                let versionsTrigger = null
+                const closeVersionsPanel = (restoreFocus = true) => {
                     versionsMessage.value = null
                     document.removeEventListener('keydown', handleVersionsKeydown)
+                    const trigger = versionsTrigger
+                    versionsTrigger = null
+                    if (restoreFocus) nextTick(() => { if (trigger?.isConnected) trigger.focus() })
                 }
 
                 const reloadMessageVersions = async (msg) => {
@@ -9554,8 +10062,463 @@
 
                 const handleVersionsKeydown = (e) => {
                     if (!versionsMessage.value) return
-                    if (e.key === 'Escape') closeVersionsPanel()
+                    if (e.key === 'Escape' && !editPeek.value) closeVersionsPanel()
                 }
+
+                // ---- The edit history as a timeline ----
+                // Word diff: what an edit inserted and removed against the version before
+                // it. Tokens are words and the runs of spaces between them, so the text
+                // reassembles exactly. A plain longest-common-subsequence table; past
+                // WORD_DIFF_CELLS it is not worth the time and the version shows as plain
+                // text, labelled so. A text with no spaces at all (Chinese, Japanese, Thai,
+                // one long word) is split into characters instead.
+                const WORD_DIFF_CELLS = 40000
+                const diffTokens = (text, byChar) => {
+                    const value = String(text || '')
+                    return byChar ? Array.from(value) : value.split(/(\s+)/).filter(Boolean)
+                }
+                const diffWords = (before, after) => {
+                    const byChar = !/\s/.test(String(before || '')) || !/\s/.test(String(after || ''))
+                    const a = diffTokens(before, byChar)
+                    const b = diffTokens(after, byChar)
+                    if (a.length * b.length > WORD_DIFF_CELLS) return null
+                    const cols = b.length + 1
+                    const table = new Uint16Array((a.length + 1) * cols)
+                    for (let i = a.length - 1; i >= 0; i--) {
+                        for (let j = b.length - 1; j >= 0; j--) {
+                            table[i * cols + j] = a[i] === b[j]
+                                ? table[(i + 1) * cols + j + 1] + 1
+                                : Math.max(table[(i + 1) * cols + j], table[i * cols + j + 1])
+                        }
+                    }
+                    const parts = []
+                    const push = (kind, text) => {
+                        const last = parts[parts.length - 1]
+                        if (last && last.kind === kind) last.text += text
+                        else parts.push({ kind, text })
+                    }
+                    let i = 0
+                    let j = 0
+                    while (i < a.length && j < b.length) {
+                        if (a[i] === b[j]) { push('same', a[i]); i++; j++ }
+                        else if (table[(i + 1) * cols + j] >= table[i * cols + j + 1]) { push('del', a[i]); i++ }
+                        else { push('ins', b[j]); j++ }
+                    }
+                    while (i < a.length) { push('del', a[i]); i++ }
+                    while (j < b.length) { push('ins', b[j]); j++ }
+                    return parts
+                }
+
+                // A version's time on the timeline: "08:54" on the send day, "Sep 30, 08:54" later.
+                const versionWhen = (msg, dateStr) => {
+                    if (!dateStr) return ''
+                    const at = moment.utc(dateStr).tz(viewerTimezone.value)
+                    if (!at.isValid()) return ''
+                    const sent = moment.utc(msg.date).tz(viewerTimezone.value)
+                    return at.isSame(sent, 'day') ? at.format('HH:mm') : at.format('MMM D, HH:mm')
+                }
+                // How long after the version before: "2 min later", "3 h later", "2 days later".
+                const versionGap = (fromStr, toStr) => {
+                    if (!fromStr || !toStr) return ''
+                    const minutes = Math.round((moment.utc(toStr).valueOf() - moment.utc(fromStr).valueOf()) / 60000)
+                    if (!Number.isFinite(minutes) || minutes <= 0) return ''
+                    if (minutes < 60) return `${minutes} min later`
+                    const hours = Math.round(minutes / 60)
+                    if (hours < 48) return `${hours} h later`
+                    return `${Math.round(hours / 24)} days later`
+                }
+
+                // A version's formatting, only when every entity fits inside its text. A
+                // version's entities point into its own text; one kept from a path that
+                // stored another spelling of the text would misplace them, so a list that
+                // does not fit is dropped and the text shows plain.
+                const fittingEntities = (text, entityList) => {
+                    if (!Array.isArray(entityList) || !entityList.length || typeof text !== 'string') return null
+                    const fits = entityList.every(e => e && Number.isInteger(e.offset) && Number.isInteger(e.length)
+                        && e.offset >= 0 && e.length > 0 && e.offset + e.length <= text.length)
+                    return fits ? entityList : null
+                }
+                // The current text of a message and its formatting, as the bubble draws it:
+                // raw_data.raw_text with raw_data.entities, else the plain text.
+                const currentVersionText = (msg) => {
+                    const rd = getRawData(msg)
+                    const entities = fittingEntities(rd?.raw_text, rd?.entities)
+                    if (entities) return { text: rd.raw_text, entities }
+                    return { text: msg?.text || '', entities: null }
+                }
+                // One piece of a version's text, start to end, with that version's
+                // formatting, drawn by the bubble's own escape-first renderer. An entity
+                // that runs past the piece is cut to it.
+                const formattedSlice = (text, entityList, start, end) => {
+                    const slice = text.slice(start, end)
+                    if (!entityList) return linkifyText(slice)
+                    const local = []
+                    for (const e of entityList) {
+                        const from = Math.max(e.offset, start)
+                        const to = Math.min(e.offset + e.length, end)
+                        if (from < to) local.push({ ...e, offset: from - start, length: to - from })
+                    }
+                    if (!local.length) return linkifyText(slice)
+                    try {
+                        return renderEntityHtml(slice, local)
+                    } catch (e) {
+                        return linkifyText(slice)
+                    }
+                }
+                // A version's card: its text with its own formatting, what its edit added
+                // underlined and what it removed struck through. A removed word keeps the
+                // formatting of the version it was removed from. Every piece is escaped.
+                const versionHtml = (entry, before) => {
+                    if (!entry.parts || !before) return formattedSlice(entry.text, entry.entities, 0, entry.text.length)
+                    let html = ''
+                    let oldAt = 0
+                    let newAt = 0
+                    for (const part of entry.parts) {
+                        const size = part.text.length
+                        if (part.kind === 'del') {
+                            html += `<span class="diff-del">${formattedSlice(before.text, before.entities, oldAt, oldAt + size)}</span>`
+                            oldAt += size
+                        } else if (part.kind === 'ins') {
+                            html += `<span class="diff-ins">${formattedSlice(entry.text, entry.entities, newAt, newAt + size)}</span>`
+                            newAt += size
+                        } else {
+                            html += formattedSlice(entry.text, entry.entities, newAt, newAt + size)
+                            oldAt += size
+                            newAt += size
+                        }
+                    }
+                    return html
+                }
+
+                // What the archive can say about how many edits there were. Only the
+                // listener sees each edit; the sync, a backup and an import read the text
+                // current at that moment, so edits between two reads leave no version.
+                // A message whose oldest kept version is newer than its send time was first
+                // archived already edited. Either way the count is a lower bound.
+                const VERSIONS_LIMIT = 100
+                const versionHistoryShape = (msg, kept) => {
+                    const truncated = kept.length >= VERSIONS_LIMIT
+                    const oldest = kept.length ? kept[kept.length - 1] : null
+                    const firstSeenEdited = !truncated && !!oldest && !!oldest.date && !!msg.date
+                        && moment.utc(oldest.date).valueOf() > moment.utc(msg.date).valueOf()
+                    const missedSome = kept.some(entry => !entry.media_only && entry.source !== 'listener')
+                    return {
+                        truncated,
+                        firstSeenEdited,
+                        lowerBound: firstSeenEdited || missedSome,
+                        edits: kept.length + (firstSeenEdited ? 1 : 0),
+                    }
+                }
+
+                // The photo or file of a version: a thumbnail for a photo, and a line
+                // naming the kind (and the file's name) that opens it. No URL when the
+                // file was never downloaded.
+                const versionMediaKind = (type) => {
+                    const value = String(type || '').toLowerCase()
+                    if (value === 'photo') return 'photo'
+                    if (value === 'video' || value === 'video_note' || value === 'animation') return 'video'
+                    if (value === 'voice' || value === 'audio') return 'audio'
+                    return 'file'
+                }
+                const versionMediaItems = (list, keyBase, prefix, urlOf) => {
+                    if (!Array.isArray(list)) return []
+                    return list.filter(Boolean).map((media, index) => {
+                        const kind = versionMediaKind(media.type)
+                        const url = urlOf(media) || ''
+                        const name = kind === 'file' && media.file_name ? ` · ${media.file_name}` : ''
+                        const missing = url ? '' : ' · not downloaded'
+                        return {
+                            key: `${keyBase}:m${index}`,
+                            url,
+                            downloadUrl: url ? url + (url.includes('?') ? '&' : '?') + 'download=1' : '',
+                            isPhoto: !!url && kind === 'photo',
+                            label: `${prefix} ${kind}${name}${missing}`,
+                        }
+                    })
+                }
+
+                // The history oldest first: "Sent" (or "First seen, already edited"),
+                // "Edit 1", ... and "Edit N, current", each with its time and how long
+                // after the one before. A version's date is when that text became current;
+                // the current text's is the shown edit time. When the archive returned its
+                // limit, or edits may have been missed, the labels drop the numbers.
+                const versionEntries = computed(() => {
+                    const msg = versionsMessage.value
+                    if (!msg) return []
+                    const kept = getMessageVersions(msg)
+                    const shape = versionHistoryShape(msg, kept)
+                    const firstLabel = shape.firstSeenEdited ? 'First seen, already edited' : 'Sent'
+                    const entries = [...kept].reverse().map((entry, index) => ({
+                        key: `${entry.date || ''}:${index}`,
+                        date: entry.date || null,
+                        what: entry.media_only ? 'Earlier media'
+                            : shape.truncated ? 'Earlier version'
+                            : index === 0 ? firstLabel
+                                : shape.lowerBound ? 'Edit' : `Edit ${index}`,
+                        text: entry.text || '',
+                        entities: fittingEntities(entry.text || '', entry.entities),
+                        current: false,
+                        mediaOnly: !!entry.media_only,
+                        media: versionMediaItems(entry.media, `${entry.date || ''}:${index}`, 'Earlier', m => m.url),
+                    }))
+                    // With an earlier photo or file in the history, the current one shows
+                    // too, so the two can be compared.
+                    const replacedMedia = entries.some(entry => entry.media.length)
+                    const current = currentVersionText(msg)
+                    entries.push({
+                        key: 'current',
+                        date: shownEditDate(msg) || msg.edit_date || null,
+                        what: shape.truncated || shape.lowerBound || !kept.length ? 'Current' : `Edit ${kept.length}, current`,
+                        text: current.text,
+                        entities: current.entities,
+                        current: true,
+                        mediaOnly: false,
+                        media: replacedMedia && msg.media ? versionMediaItems([msg.media], 'current', 'Current', m => (m.file_path ? getMediaUrl(msg) : '')) : [],
+                    })
+                    // A version kept only as media has no text to compare: the diff runs
+                    // between the text versions on either side of it.
+                    let textBefore = null
+                    for (let index = 0; index < entries.length; index++) {
+                        const entry = entries[index]
+                        const before = index > 0 ? entries[index - 1] : null
+                        entry.when = versionWhen(msg, entry.date)
+                        entry.gap = before ? versionGap(before.date, entry.date) : ''
+                        if (entry.mediaOnly) {
+                            entry.html = ''
+                            continue
+                        }
+                        const previous = textBefore
+                        textBefore = entry
+                        if (previous) {
+                            entry.parts = diffWords(previous.text, entry.text)
+                            entry.formattingOnly = previous.text === entry.text
+                                && JSON.stringify(previous.entities || []) !== JSON.stringify(entry.entities || [])
+                        }
+                        entry.html = versionHtml(entry, previous)
+                    }
+                    return entries
+                })
+                const versionsHaveDiff = computed(() => versionEntries.value.some(entry => entry.parts && entry.parts.some(part => part.kind !== 'same')))
+                // "Sent September 29 at 16:29 · 2 earlier versions", or "· at least 3
+                // edits" when the archive may have missed some.
+                const versionsSubtitle = computed(() => {
+                    const msg = versionsMessage.value
+                    if (!msg) return ''
+                    const sent = `Sent ${fullStamp(msg.date)}`
+                    const loaded = getMessageVersions(msg)
+                    const shape = versionHistoryShape(msg, loaded)
+                    if (loaded.length && shape.lowerBound && !shape.truncated) {
+                        return `${sent} · at least ${shape.edits} ${shape.edits === 1 ? 'edit' : 'edits'}`
+                    }
+                    const kept = loaded.length || editedCount(msg)
+                    return kept ? `${sent} · ${kept} earlier ${kept === 1 ? 'version' : 'versions'}` : sent
+                })
+
+                // Another chat: the history and the peek belong to a message of the chat that was left.
+                watch(() => selectedChat.value?.id ?? null, () => {
+                    if (versionsMessage.value) closeVersionsPanel(false)
+                    closeEditPeek()
+                })
+
+                // ---- The peek on the pencil (hover, keyboard focus, long press) ----
+                // One peek at a time, anchored to the pencil that opened it. A pointer opens
+                // it after a short rest and may move onto it within a grace time, so it
+                // neither flickers nor closes on its way to "See all".
+                const editPeek = ref(null)
+                const editPeekEl = ref(null)
+                const editPeekPos = ref({ top: 0, left: 0, placed: false })
+                const EDIT_PEEK_DELAY = 400
+                const EDIT_PEEK_GRACE = 250
+                const EDIT_PEEK_LONG_PRESS = 500
+                let editPeekAnchor = null
+                let editPeekOpenTimer = null
+                let editPeekCloseTimer = null
+                let editLongPressTimer = null
+                let editLongPressStart = null
+                let editPeekSuppressClickUntil = 0
+                let editPeekFrame = 0
+                const isEditPeekFor = (msg) => !!editPeek.value && messageVersionsKey(editPeek.value.msg) === messageVersionsKey(msg)
+                // The text the last edit replaced: the newest kept text version, with the
+                // words that edit removed struck through, and when that text was current.
+                const editPeekBefore = computed(() => {
+                    const msg = editPeek.value?.msg
+                    if (!msg) return null
+                    const kept = getMessageVersions(msg).filter(entry => !entry.media_only)
+                    if (!kept.length) return null
+                    const before = kept[0]
+                    const beforeText = before.text || ''
+                    const parts = diffWords(beforeText, currentVersionText(msg).text)
+                    const when = versionWhen(msg, before.date)
+                    const what = kept.length === 1 && kept.length < VERSIONS_LIMIT ? 'sent' : 'edited'
+                    return {
+                        label: when ? `Before the last edit · ${what} ${when}` : 'Before the last edit',
+                        text: beforeText,
+                        parts: parts && beforeText ? parts.filter(part => part.kind !== 'ins') : null,
+                    }
+                })
+                // Every text of the message: the kept ones and the current one.
+                const editPeekVersionCount = computed(() => {
+                    const msg = editPeek.value?.msg
+                    if (!msg) return 0
+                    return Math.max(getMessageVersions(msg).length, editedCount(msg)) + 1
+                })
+                const clearEditPeekTimers = () => {
+                    clearTimeout(editPeekOpenTimer)
+                    clearTimeout(editPeekCloseTimer)
+                    editPeekOpenTimer = null
+                    editPeekCloseTimer = null
+                }
+                // Above the pencil, its right edge on the pencil's, inside the screen with
+                // 8px to spare; below the pencil when there is no room above.
+                const placeEditPeek = () => {
+                    const peek = editPeekEl.value
+                    const anchor = editPeekAnchor
+                    if (!editPeek.value || !peek) return
+                    if (!anchor?.isConnected) {
+                        closeEditPeek()
+                        return
+                    }
+                    const margin = 8
+                    const gap = 6
+                    const a = anchor.getBoundingClientRect()
+                    const width = peek.offsetWidth
+                    const height = peek.offsetHeight
+                    const viewportWidth = document.documentElement.clientWidth || window.innerWidth
+                    const viewportHeight = window.innerHeight
+                    const left = Math.max(margin, Math.min(a.right - width, viewportWidth - margin - width))
+                    let top = a.top - gap - height
+                    if (top < margin) top = a.bottom + gap
+                    top = Math.max(margin, Math.min(top, viewportHeight - margin - height))
+                    editPeekPos.value = { top: Math.round(top), left: Math.round(left), placed: true }
+                }
+                const placeEditPeekSoon = () => {
+                    if (editPeekFrame) return
+                    editPeekFrame = requestAnimationFrame(() => {
+                        editPeekFrame = 0
+                        placeEditPeek()
+                    })
+                }
+                const openEditPeek = (msg, anchor) => {
+                    clearEditPeekTimers()
+                    if (versionsMessage.value && messageVersionsKey(versionsMessage.value) === messageVersionsKey(msg)) return
+                    const already = editPeek.value && editPeekAnchor === anchor
+                    editPeekAnchor = anchor
+                    if (!already) {
+                        editPeekPos.value = { top: 0, left: 0, placed: false }
+                        editPeek.value = { msg }
+                    }
+                    const key = messageVersionsKey(msg)
+                    if (editedCount(msg) > 0 && !messageVersionsByMessage.value[key] && !messageVersionsLoading.value[key]) {
+                        loadMessageVersions(msg)
+                    }
+                    document.addEventListener('keydown', handleEditPeekKeydown, true)
+                    document.addEventListener('pointerdown', handleEditPeekOutside, true)
+                    window.addEventListener('scroll', placeEditPeekSoon, true)
+                    window.addEventListener('resize', placeEditPeekSoon)
+                    nextTick(placeEditPeek)
+                }
+                const closeEditPeek = () => {
+                    clearEditPeekTimers()
+                    if (!editPeek.value) return
+                    editPeek.value = null
+                    editPeekAnchor = null
+                    document.removeEventListener('keydown', handleEditPeekKeydown, true)
+                    document.removeEventListener('pointerdown', handleEditPeekOutside, true)
+                    window.removeEventListener('scroll', placeEditPeekSoon, true)
+                    window.removeEventListener('resize', placeEditPeekSoon)
+                }
+                const scheduleEditPeekClose = () => {
+                    clearTimeout(editPeekOpenTimer)
+                    editPeekOpenTimer = null
+                    if (!editPeek.value || editPeekCloseTimer) return
+                    editPeekCloseTimer = setTimeout(() => {
+                        editPeekCloseTimer = null
+                        // Keyboard focus still on the pencil keeps it open.
+                        if (editPeekAnchor && document.activeElement === editPeekAnchor && editPeekAnchor.matches(':focus-visible')) return
+                        closeEditPeek()
+                    }, EDIT_PEEK_GRACE)
+                }
+                const cancelEditPeekClose = () => {
+                    clearTimeout(editPeekCloseTimer)
+                    editPeekCloseTimer = null
+                }
+                // Escape closes the peek first, and only the peek.
+                const handleEditPeekKeydown = (e) => {
+                    if (e.key !== 'Escape' || !editPeek.value) return
+                    e.preventDefault()
+                    e.stopPropagation()
+                    closeEditPeek()
+                }
+                // A tap or a click anywhere else closes it.
+                const handleEditPeekOutside = (e) => {
+                    if (!editPeek.value) return
+                    if (editPeekEl.value?.contains(e.target) || editPeekAnchor?.contains(e.target)) return
+                    closeEditPeek()
+                }
+                const onEditMarkPointerEnter = (msg, e) => {
+                    if (e.pointerType === 'touch') return
+                    cancelEditPeekClose()
+                    if (editPeek.value && editPeekAnchor === e.currentTarget) return
+                    clearTimeout(editPeekOpenTimer)
+                    const anchor = e.currentTarget
+                    editPeekOpenTimer = setTimeout(() => openEditPeek(msg, anchor), editPeek.value ? 0 : EDIT_PEEK_DELAY)
+                }
+                const onEditMarkPointerLeave = (e) => {
+                    if (e.pointerType === 'touch') return
+                    scheduleEditPeekClose()
+                }
+                // A keyboard focus peeks at once; a pointer's click focus does not.
+                const onEditMarkFocus = (msg, e) => {
+                    if (e.currentTarget.matches?.(':focus-visible')) openEditPeek(msg, e.currentTarget)
+                }
+                const onEditMarkBlur = (e) => {
+                    if (editPeekEl.value?.contains(e.relatedTarget)) return
+                    if (editPeekAnchor === e.currentTarget) closeEditPeek()
+                }
+                // A long press on a touch screen peeks, and the tap that ends it does not
+                // open the history.
+                const onEditMarkPointerDown = (msg, e) => {
+                    if (e.pointerType !== 'touch') return
+                    cancelEditLongPress()
+                    const anchor = e.currentTarget
+                    editLongPressStart = { x: e.clientX, y: e.clientY }
+                    editLongPressTimer = setTimeout(() => {
+                        editLongPressTimer = null
+                        editPeekSuppressClickUntil = Date.now() + 1000
+                        openEditPeek(msg, anchor)
+                    }, EDIT_PEEK_LONG_PRESS)
+                }
+                const onEditMarkPointerMove = (e) => {
+                    if (!editLongPressTimer || !editLongPressStart) return
+                    if (Math.hypot(e.clientX - editLongPressStart.x, e.clientY - editLongPressStart.y) > 10) cancelEditLongPress()
+                }
+                const cancelEditLongPress = () => {
+                    clearTimeout(editLongPressTimer)
+                    editLongPressTimer = null
+                    editLongPressStart = null
+                }
+                // The system menu a long press would open gives way to the peek.
+                const onEditMarkContextMenu = (e) => {
+                    if (editLongPressTimer || Date.now() < editPeekSuppressClickUntil) e.preventDefault()
+                }
+                // A click opens the history (which says so when no earlier text was seen).
+                const onEditMarkClick = (msg) => {
+                    if (Date.now() < editPeekSuppressClickUntil) return
+                    closeEditPeek()
+                    toggleMessageVersions(msg)
+                }
+                const openVersionsFromPeek = () => {
+                    const msg = editPeek.value?.msg
+                    const anchor = editPeekAnchor
+                    closeEditPeek()
+                    if (!msg) return
+                    anchor?.focus?.({ preventScroll: true })
+                    toggleMessageVersions(msg)
+                }
+                // The peek grows when the earlier text arrives: place it again.
+                watch(() => (editPeek.value
+                    ? `${messageVersionsKey(editPeek.value.msg)}|${isMessageVersionsLoading(editPeek.value.msg)}|${getMessageVersions(editPeek.value.msg).length}`
+                    : ''), (key) => { if (key) nextTick(placeEditPeek) })
 
                 // Custom (premium) emoji, drawn the way Telegram's Web A draws them:
                 // the fallback character stays in the page as real text, so
@@ -10915,7 +11878,7 @@
                 const deletedKey = (msg) => `${msg.chat_id ?? selectedChat.value?.id}:${msg.id}`
                 const isDeletedOpen = (msg) => !!openDeletedMessages.value[deletedKey(msg)]
                 const isDeletedFolded = (msg) =>
-                    deletedFoldable(msg) && !deletedOnly.value && !messageSearchQuery.value.trim() && !isDeletedOpen(msg)
+                    deletedFoldable(msg) && !deletedOnly.value && !editedOnly.value && !messageSearchQuery.value.trim() && !isDeletedOpen(msg)
                 // "Deleted photo", by what the message held.
                 const DELETED_KIND = {
                     photo: 'Deleted photo',
@@ -10999,6 +11962,7 @@
                 const openDeletedOnly = async () => {
                     if (!selectedChat.value || deletedOnly.value) return
                     if (showPinnedOnly.value) closePinnedView()
+                    editedOnly.value = false
                     deletedOnly.value = true
                     await reloadMessageList()
                 }
@@ -11019,6 +11983,7 @@
                     if (!selectedChat.value) return
                     const chatId = selectedChat.value.id
                     deletedOnly.value = false
+                    editedOnly.value = false
                     messageSearchQuery.value = ''
                     lastSearchedQuery.value = ''
                     searchMatchCount.value = 0
@@ -11711,6 +12676,49 @@
                     toggleMessageVersions,
                     closeVersionsPanel,
                     reloadMessageVersions,
+                    versionEntries,
+                    versionsHaveDiff,
+                    versionsSubtitle,
+                    editedOnly,
+                    chatEditedCount,
+                    openEditedOnly,
+                    openEditedOnlyFromProfile,
+                    closeEditedOnly,
+                    editedCount,
+                    shownEditDate,
+                    isEditedMessage,
+                    editedLabel,
+                    editedHeadText,
+                    formatCount,
+                    editPeek,
+                    editPeekEl,
+                    editPeekPos,
+                    editPeekBefore,
+                    editPeekVersionCount,
+                    isEditPeekFor,
+                    cancelEditPeekClose,
+                    onEditMarkPointerEnter,
+                    onEditMarkPointerLeave,
+                    onEditMarkPointerDown,
+                    onEditMarkPointerMove,
+                    cancelEditLongPress,
+                    onEditMarkContextMenu,
+                    onEditMarkFocus,
+                    onEditMarkBlur,
+                    onEditMarkClick,
+                    openVersionsFromPeek,
+                    removedReactions,
+                    hasReactionRow,
+                    removedReactionCount,
+                    removedReactionsLabel,
+                    isRemovedReactionsOpen,
+                    toggleRemovedReactions,
+                    removedReactionText,
+                    removedReactionTitle,
+                    currentPoll,
+                    snapshotNote,
+                    snapshotTitle,
+                    pollKindLabel,
                     formatMessageVersionDate,
                     formatLastBackupTime,
                     formatReactionEmoji,
