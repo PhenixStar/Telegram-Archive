@@ -296,8 +296,14 @@ async def get_messages(
     date_from: str | None = None,
     date_to: str | None = None,
     topic_id: int | None = None,
+    deleted_only: bool = False,
 ):
-    """Get messages for a specific chat with user and media info."""
+    """Get messages for a specific chat with user and media info.
+
+    ``deleted_only=true`` keeps only the messages deleted in Telegram that the
+    archive kept (``is_deleted=1``), newest first. It reads, never writes, and
+    runs after the chat-access check above, so it cannot widen what a viewer sees.
+    """
     user_chat_ids = get_user_chat_ids(user)
     if user_chat_ids is not None and chat_id not in user_chat_ids:
         raise HTTPException(status_code=403, detail="Access denied")
@@ -323,6 +329,7 @@ async def get_messages(
             date_from=parsed_date_from,
             date_to=parsed_date_to,
             topic_id=topic_id,
+            deleted_only=deleted_only,
         )
         return messages
     except Exception as e:

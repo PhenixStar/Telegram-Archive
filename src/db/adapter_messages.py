@@ -467,6 +467,7 @@ class MessageMixin:
         date_from: datetime | None = None,
         date_to: datetime | None = None,
         topic_id: int | None = None,
+        deleted_only: bool = False,
     ) -> list[dict[str, Any]]:
         """
         Get messages with user info and media info for web viewer.
@@ -491,6 +492,9 @@ class MessageMixin:
             date_from: Filter - only messages on or after this date
             date_to: Filter - only messages on or before this date
             topic_id: Optional forum topic ID to filter messages by thread
+            deleted_only: Keep only the rows deleted in Telegram that the archive
+                kept (``is_deleted=1``). A read-only narrowing that combines with
+                every other filter and cursor.
 
         Returns:
             List of message dictionaries with user and media info
@@ -526,6 +530,10 @@ class MessageMixin:
             # strict (NULL coalesces to 1, which only matches topic_id=1).
             if topic_id is not None:
                 stmt = stmt.where(func.coalesce(Message.reply_to_top_id, 1) == topic_id)
+
+            # The viewer's "Deleted only" list: the kept deletions of this chat.
+            if deleted_only:
+                stmt = stmt.where(Message.is_deleted == 1)
 
             if search:
                 digits_only = re.sub(r'[^\d]', '', search)
@@ -1370,7 +1378,7 @@ class MessageMixin:
         """Get statistics for a specific chat (message count, media count, total size).
 
         Returns:
-            Dict with keys: messages, media_files, total_size_bytes, first_message_date, last_message_date
+            Dict with keys: messages, deleted_messages, media_files, total_size_bytes, first_message_date, last_message_date
         """
         async with self.db_manager.async_session_factory() as session:
             # Message count
@@ -1395,9 +1403,16 @@ class MessageMixin:
             first_message = date_row[0]
             last_message = date_row[1]
 
+            # Rows deleted in Telegram that the archive kept (the viewer's "Deleted messages" count)
+            deleted_result = await session.execute(
+                select(func.count(Message.id)).where(and_(Message.chat_id == chat_id, Message.is_deleted == 1))
+            )
+            deleted_count = deleted_result.scalar() or 0
+
             return {
                 "chat_id": chat_id,
                 "messages": int(message_count),
+                "deleted_messages": int(deleted_count),
                 "media_files": int(media_count),
                 "total_size_bytes": int(total_size),
                 "total_size_mb": round(total_size / (1024 * 1024), 2) if total_size else 0,
