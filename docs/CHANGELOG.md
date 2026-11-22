@@ -4,6 +4,18 @@ All notable changes to this project are documented here.
 
 For upgrade instructions, see [Upgrading](#upgrading) at the bottom.
 
+## [7.18.4] - 2026-11-23
+
+### Fixed
+- **Videos in the chat are drawn as their still** (upstream #579): bubbles and
+  album tiles show the clip's thumbnail as a lazy image and the lightbox plays
+  the file, so clips never hold the browser's connections. No still keeps the
+  tinted box and play mark; a file that is gone shows the Missing placeholder.
+- **Long rich messages that arrive cut short are completed** (upstream #577):
+  the sweep, the edit check and the listener fetch the whole Rich Text Editor
+  tree; when that fails, a text that is a prefix of the archived one replaces
+  nothing. The listener now renders rich messages the way the sweep does.
+
 ## [7.18.3] - 2026-11-23
 
 ### Security

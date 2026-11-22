@@ -1286,7 +1286,7 @@ wheels = [
 
 [[package]]
 name = "telegram-archive"
-version = "7.18.3"
+version = "7.18.4"
 source = { editable = "." }
 dependencies = [
     { name = "aiosqlite" },
