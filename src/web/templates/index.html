@@ -3303,21 +3303,38 @@
                         </button>
                     </div>
                 </div>
-                <p class="mb-3 text-xs text-tg-muted">
-                    Deletions and edits the archive kept. Deletions appear here when DELETION_MODE=soft.
+                <p class="mb-2 text-xs text-tg-muted">
+                    Deletions, edits and replaced media the archive kept. Deletions appear here when DELETION_MODE=soft.
                 </p>
+                <!-- Narrow to the open chat (or widen back), and opt in to reactions taken back. -->
+                <div class="mb-3 flex flex-wrap items-center gap-2 text-xs">
+                    <button v-if="changesChat || selectedChat" type="button" @click="toggleChangesChat"
+                        :aria-pressed="changesChat ? 'true' : 'false'"
+                        :title="changesChat ? 'Show every chat' : 'Show only the open chat'"
+                        :class="changesChat ? 'bg-blue-500/20 text-blue-200 border-blue-400/60' : 'text-tg-muted border-gray-600 hover:bg-white/5'"
+                        class="max-w-[70%] inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border focus:outline-none focus:ring-2 focus:ring-blue-400">
+                        <span class="truncate">{{ changesChat ? 'Only ' + changesChat.title : 'This chat only' }}</span>
+                        <svg v-if="changesChat" class="w-3 h-3 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M6 18L18 6M6 6l12 12"></path>
+                        </svg>
+                    </button>
+                    <label class="inline-flex items-center gap-1.5 text-tg-muted cursor-pointer">
+                        <input type="checkbox" v-model="changesReactions" @change="reloadChangesFeed" class="rounded">
+                        Reactions taken back
+                    </label>
+                </div>
                 <div class="flex-1 overflow-y-auto space-y-2 pr-1">
                     <div v-if="changesLoading && !changesFeed.length" class="text-sm text-tg-muted py-6 text-center">Loading…</div>
                     <div v-else-if="!changesFeed.length" class="text-sm text-tg-muted py-6 text-center">
-                        Nothing changed in this window.
+                        {{ changesChat ? 'Nothing changed in this chat in this window.' : 'Nothing changed in this window.' }}
                     </div>
-                    <article v-for="change in changesFeed" :key="change.kind + ':' + change.chat.chat_id + ':' + change.message_id + ':' + change.date"
+                    <article v-for="change in changesFeed" :key="change.cursor || (change.kind + ':' + change.chat.chat_id + ':' + change.message_id + ':' + change.date)"
                         class="rounded-xl border border-gray-700 bg-black/20 p-3 cursor-pointer hover:bg-white/5"
                         @click="openChangeResult(change)">
                         <header class="flex items-center gap-2 text-xs mb-1.5">
-                            <span :class="change.kind === 'deleted' ? 'bg-red-500/20 text-red-300' : 'bg-amber-500/20 text-amber-300'"
+                            <span :class="changeKindClass(change.kind)"
                                 class="px-2 py-0.5 rounded-full font-semibold uppercase tracking-wide">
-                                {{ change.kind }}
+                                {{ changeKindLabel(change.kind) }}
                             </span>
                             <span class="text-white font-medium truncate">{{ change.chat.title || 'Unnamed chat' }}</span>
                             <span v-if="change.sender_name" class="text-tg-muted truncate">· {{ change.sender_name }}</span>
@@ -3325,6 +3342,14 @@
                         </header>
                         <div v-if="change.kind === 'deleted'" class="text-sm text-gray-200 whitespace-pre-wrap break-words">
                             {{ change.text || '(no text — media or service message)' }}
+                        </div>
+                        <div v-else-if="change.kind === 'media_replaced'" class="text-sm space-y-1">
+                            <div class="text-tg-muted">Earlier {{ change.media_type || 'media' }}<template v-if="change.file_name"> · <bdi>{{ change.file_name }}</bdi></template> was replaced by an edit</div>
+                            <div v-if="change.text" class="text-gray-200 whitespace-pre-wrap break-words">{{ change.text }}</div>
+                        </div>
+                        <div v-else-if="change.kind === 'reaction'" class="text-sm space-y-1">
+                            <div class="text-gray-200">{{ change.emoji }} {{ change.count }} taken back ({{ change.count_before }} → {{ change.count_after }})</div>
+                            <div v-if="change.text" class="text-tg-muted whitespace-pre-wrap break-words line-clamp-2">{{ change.text }}</div>
                         </div>
                         <div v-else class="text-sm space-y-1">
                             <div class="text-tg-muted line-through whitespace-pre-wrap break-words">{{ change.old_text || '(empty)' }}</div>
@@ -6354,6 +6379,12 @@
                 const changesNextBefore = ref(null)
                 const changesLoading = ref(false)
                 const changesSince = ref('7')  // days; '' = all time
+                // The one chat the feed is narrowed to ({ chat_id, title }), or null
+                // for every chat. Never remembered: each opening starts unscoped.
+                const changesChat = ref(null)
+                const changesReactions = ref(false)
+                // Drops a response that a newer request (filter change) superseded.
+                let changesRequestSeq = 0
 
                 const changesSinceIso = () => {
                     if (!changesSince.value) return null
@@ -6361,20 +6392,28 @@
                     return new Date(Date.now() - days * 24 * 3600 * 1000).toISOString()
                 }
 
+                // ``before`` here is the server's row cursor (next_cursor): it names
+                // the last row's place, so rows sharing its timestamp are not skipped.
                 const fetchChanges = async (before) => {
+                    const seq = ++changesRequestSeq
                     changesLoading.value = true
                     try {
                         const params = new URLSearchParams({ limit: '50' })
                         const since = changesSinceIso()
                         if (since) params.set('since', since)
-                        if (before) params.set('before', before)
+                        if (before) params.set('cursor', before)
+                        if (changesChat.value) params.set('chat_id', String(changesChat.value.chat_id))
+                        if (changesReactions.value) params.set('reactions', 'true')
                         const resp = await fetch(`/api/changes?${params}`, { credentials: 'include' })
+                        if (seq !== changesRequestSeq) return
                         if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
                         const data = await resp.json()
+                        if (seq !== changesRequestSeq) return
                         if (before) changesFeed.value = changesFeed.value.concat(data.changes)
                         else changesFeed.value = data.changes
-                        changesNextBefore.value = data.next_before
+                        changesNextBefore.value = data.next_cursor ?? null
                     } catch (e) {
+                        if (seq !== changesRequestSeq) return
                         // Best-effort UI, but a load-more failure must not eat the
                         // cursor: keeping it leaves the "Load older" button in place
                         // as the retry affordance. Only an INITIAL failure clears to
@@ -6384,14 +6423,36 @@
                             changesNextBefore.value = null
                         }
                     } finally {
-                        changesLoading.value = false
+                        if (seq === changesRequestSeq) changesLoading.value = false
                     }
                 }
 
-                const openChangesFeed = () => {
+                // With a chat the feed opens narrowed to it; the sidebar button
+                // passes its click event (no chat) and shows every chat.
+                const openChangesFeed = (chat = null) => {
+                    changesChat.value = chat && chat.id != null ? { chat_id: chat.id, title: getChatName(chat) || 'Unnamed chat' } : null
+                    changesFeed.value = []
+                    changesNextBefore.value = null
                     showChangesFeed.value = true
                     fetchChanges(null)
                 }
+                // The chip: narrow to the open chat, or widen back to every chat,
+                // keeping the period and kinds. Cards of the other scope go at once.
+                const toggleChangesChat = () => {
+                    if (changesChat.value) changesChat.value = null
+                    else if (selectedChat.value) changesChat.value = { chat_id: selectedChat.value.id, title: getChatName(selectedChat.value) || 'Unnamed chat' }
+                    else return
+                    changesFeed.value = []
+                    changesNextBefore.value = null
+                    fetchChanges(null)
+                }
+                const CHANGE_KIND_LABELS = { deleted: 'deleted', edited: 'edited', media_replaced: 'media replaced', reaction: 'reaction' }
+                const changeKindLabel = (kind) => CHANGE_KIND_LABELS[kind] || kind
+                const changeKindClass = (kind) => ({
+                    deleted: 'bg-red-500/20 text-red-300',
+                    media_replaced: 'bg-sky-500/20 text-sky-300',
+                    reaction: 'bg-violet-500/20 text-violet-300',
+                }[kind] || 'bg-amber-500/20 text-amber-300')
                 const reloadChangesFeed = () => fetchChanges(null)
                 const loadMoreChanges = () => {
                     if (changesNextBefore.value) fetchChanges(changesNextBefore.value)
@@ -11791,6 +11852,11 @@
                     changesNextBefore,
                     changesLoading,
                     changesSince,
+                    changesChat,
+                    changesReactions,
+                    toggleChangesChat,
+                    changeKindLabel,
+                    changeKindClass,
                     openChangesFeed,
                     reloadChangesFeed,
                     loadMoreChanges,

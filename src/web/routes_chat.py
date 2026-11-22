@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
+from ..db.adapter_changes import parse_utc_timestamp
 from ..db.adapter_sync import (
     PER_CHAT_MEDIA_BYTES_KEY,
     PER_CHAT_MEDIA_COUNTS_KEY,
@@ -734,15 +735,25 @@ async def export_chat(
     format: str = Query("json", description="Export format: json or csv"),
     date_from: str | None = Query(None, description="Only messages on/after this date (ISO 8601)"),
     date_to: str | None = Query(None, description="Only messages on/before this date (ISO 8601)"),
+    changed_since: str | None = Query(
+        None, description="Only messages whose archive record changed at/after this time (ISO 8601, naive = UTC)"
+    ),
     user: UserContext = Depends(require_auth),
 ):
-    """Export chat history to JSON or CSV, optionally windowed by date.
+    """Export chat history to JSON or CSV, optionally windowed by date or change time.
 
     ``date_from``/``date_to`` are both inclusive, matching the same params on
     ``GET .../messages`` — one date-range contract for the whole chat-history
-    surface. The window also applies to the JSON export's preserved
-    ``message_versions``, filtered by each version's own message date, so a
-    windowed export cannot advertise edits from outside the requested range.
+    surface. ``changed_since`` keeps only the messages whose archive record
+    changed at or after that instant (stored, deleted, edited, media
+    replaced, poll/preview state, reactions), each with its whole history,
+    so a scheduled export catches changes to old messages.
+
+    Every message says what the archive kept: ``is_deleted``, ``deleted_at``,
+    ``edit_date``, ``media`` (its current media) and ``versions`` (every
+    earlier text and media, oldest first, whatever the version's date), read
+    in one snapshot. The flat ``message_versions`` list of the JSON file stays
+    for readers of it, filtered by each version's own date in the window.
     """
     if user.no_download:
         raise HTTPException(status_code=403, detail="Downloads disabled for this account")
@@ -756,6 +767,10 @@ async def export_chat(
     parsed_date_to = _parse_iso_date(date_to, "date_to")
     if parsed_date_from is not None and parsed_date_to is not None and parsed_date_from > parsed_date_to:
         raise HTTPException(status_code=400, detail="date_from must be before date_to")
+    try:
+        parsed_changed_since = parse_utc_timestamp(changed_since) if changed_since is not None else None
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid changed_since timestamp. Use ISO 8601.") from None
 
     def _version_in_window(version: dict) -> bool:
         # iter_message_versions_for_export is out of this lane's scope (owned
@@ -769,6 +784,15 @@ async def export_chat(
             return False
         return True
 
+    def _export_messages(with_file: bool = False):
+        return deps.db.iter_messages_for_export_with_history(
+            chat_id,
+            date_from=parsed_date_from,
+            date_to=parsed_date_to,
+            changed_since=parsed_changed_since,
+            with_file=with_file,
+        )
+
     try:
         chat = await deps.db.get_chat_by_id(chat_id)
         if not chat:
@@ -779,27 +803,52 @@ async def export_chat(
 
         if format == "csv":
             filename = f"{safe_name}_export.csv"
-            include_media = True
 
             async def iter_csv():
                 buf = io.StringIO()
                 writer = csv.writer(buf)
-                writer.writerow(["id", "date", "sender_name", "text", "media_type", "media_file"])
+                # The first six columns keep their meaning and order: one row per
+                # current media of a message (one row with empty media columns
+                # when it has none). The rest say what the archive kept.
+                writer.writerow(
+                    [
+                        "id",
+                        "date",
+                        "sender_name",
+                        "text",
+                        "media_type",
+                        "media_file",
+                        "media_id",
+                        "is_deleted",
+                        "deleted_at",
+                        "edit_date",
+                        "earlier_versions",
+                    ]
+                )
                 yield buf.getvalue()
                 buf.seek(0)
                 buf.truncate(0)
 
-                async for msg in deps.db.get_messages_for_export(
-                    chat_id, include_media=include_media, date_from=parsed_date_from, date_to=parsed_date_to
-                ):
-                    writer.writerow([
+                async for msg in _export_messages(with_file=True):
+                    common = [
                         msg.get("id", ""),
                         msg.get("date", ""),
                         msg.get("sender", {}).get("name", ""),
                         msg.get("text", "") or "",
-                        msg.get("media_type", "") or "",
-                        msg.get("media_path", "") or "",
-                    ])
+                    ]
+                    kept = [
+                        1 if msg.get("is_deleted") else 0,
+                        msg.get("deleted_at") or "",
+                        msg.get("edit_date") or "",
+                        len(msg.get("versions") or ()),
+                    ]
+                    for media in msg.get("media") or [None]:
+                        media_columns = (
+                            [media.get("type") or "", media.get("file_path") or "", media.get("media_id") or ""]
+                            if media
+                            else ["", "", ""]
+                        )
+                        writer.writerow([*common, *media_columns, *kept])
                     yield buf.getvalue()
                     buf.seek(0)
                     buf.truncate(0)
@@ -819,16 +868,21 @@ async def export_chat(
         async def iter_json():
             yield "{\n"
             yield f'  "chat": {json.dumps(chat_metadata, ensure_ascii=False, default=str)},\n'
-            if date_from or date_to:
+            if date_from or date_to or parsed_changed_since:
                 # Record what this file contains — a windowed export must not
                 # masquerade as the full history.
                 window = {"date_from": date_from, "date_to": date_to}
+                if parsed_changed_since:
+                    window["changed_since"] = parsed_changed_since.isoformat()
                 yield f'  "filters": {json.dumps(window, ensure_ascii=False)},\n'
             yield '  "messages": [\n'
             first = True
-            async for msg in deps.db.get_messages_for_export(
-                chat_id, date_from=parsed_date_from, date_to=parsed_date_to
-            ):
+            # With changed_since, the flat list below keeps only versions of the
+            # exported messages; only ids that have versions are remembered.
+            ids_with_versions: set[int] = set()
+            async for msg in _export_messages():
+                if msg["versions"]:
+                    ids_with_versions.add(msg["id"])
                 if not first:
                     yield ",\n"
                 first = False
@@ -840,6 +894,8 @@ async def export_chat(
             first_version = True
             async for version in deps.db.iter_message_versions_for_export(chat_id):
                 if not _version_in_window(version):
+                    continue
+                if parsed_changed_since is not None and version.get("message_id") not in ids_with_versions:
                     continue
                 if not first_version:
                     yield ",\n"

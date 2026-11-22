@@ -46,11 +46,14 @@ async def test_export_to_json_writes_correct_structure():
     temp_dir = tempfile.mkdtemp()
     try:
         mock_db = AsyncMock()
-        mock_db.get_messages_by_date_range = AsyncMock(
-            return_value=[
-                {"id": 1, "text": "hello", "date": "2024-01-01"},
-                {"id": 2, "text": "world", "date": "2024-01-02"},
-            ]
+        mock_db.get_messages_for_backup_export = AsyncMock(
+            return_value=(
+                [
+                    {"id": 1, "text": "hello", "date": "2024-01-01", "media": [], "versions": []},
+                    {"id": 2, "text": "world", "date": "2024-01-02", "media": [], "versions": []},
+                ],
+                [],
+            )
         )
         mock_db.get_all_chats = AsyncMock(
             return_value=[
@@ -85,7 +88,7 @@ async def test_export_to_json_with_date_filters():
     temp_dir = tempfile.mkdtemp()
     try:
         mock_db = AsyncMock()
-        mock_db.get_messages_by_date_range = AsyncMock(return_value=[])
+        mock_db.get_messages_for_backup_export = AsyncMock(return_value=([], []))
         mock_db.get_all_chats = AsyncMock(return_value=[])
 
         exporter = BackupExporter(mock_db)
@@ -93,11 +96,12 @@ async def test_export_to_json_with_date_filters():
 
         await exporter.export_to_json(output_file, chat_id=123, start_date="2024-01-01", end_date="2024-06-30")
 
-        mock_db.get_messages_by_date_range.assert_awaited_once()
-        call_args = mock_db.get_messages_by_date_range.call_args
+        mock_db.get_messages_for_backup_export.assert_awaited_once()
+        call_args = mock_db.get_messages_for_backup_export.call_args
         assert call_args[0][0] == 123
         assert call_args[0][1] == datetime(2024, 1, 1)
         assert call_args[0][2] == datetime(2024, 6, 30)
+        assert call_args.kwargs["changed_since"] is None
 
         with open(output_file, encoding="utf-8") as f:
             data = json.load(f)
@@ -114,7 +118,7 @@ async def test_export_to_json_creates_parent_directories():
     temp_dir = tempfile.mkdtemp()
     try:
         mock_db = AsyncMock()
-        mock_db.get_messages_by_date_range = AsyncMock(return_value=[])
+        mock_db.get_messages_for_backup_export = AsyncMock(return_value=([], []))
         mock_db.get_all_chats = AsyncMock(return_value=[])
 
         exporter = BackupExporter(mock_db)
@@ -267,7 +271,7 @@ async def test_async_main_export_command():
             result = await async_main()
 
         assert result == 0
-        mock_exporter.export_to_json.assert_awaited_once_with(output_file, 123, None, None)
+        mock_exporter.export_to_json.assert_awaited_once_with(output_file, 123, None, None, None)
         mock_exporter.close.assert_awaited_once()
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)

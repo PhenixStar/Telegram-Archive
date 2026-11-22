@@ -287,14 +287,30 @@ class TestChangesFeedEndpoint:
         set_user(UserContext(username="m", role="master", allowed_chat_ids=None))
         resp = client.get("/api/changes")
         assert resp.status_code == 200
-        deps.db.get_recent_changes.assert_called_once_with(since=None, before=None, limit=50, allowed_chat_ids=None)
+        deps.db.get_recent_changes.assert_called_once_with(
+            since=None,
+            before=None,
+            cursor=None,
+            limit=50,
+            allowed_chat_ids=None,
+            chat_id=None,
+            with_reactions=False,
+        )
 
     def test_restricted_viewer_scope_forwarded(self, changes_client):
         client, deps, set_user, UserContext = changes_client
         set_user(UserContext(username="v", role="viewer", allowed_chat_ids={-1001}))
         resp = client.get("/api/changes")
         assert resp.status_code == 200
-        deps.db.get_recent_changes.assert_called_once_with(since=None, before=None, limit=50, allowed_chat_ids={-1001})
+        deps.db.get_recent_changes.assert_called_once_with(
+            since=None,
+            before=None,
+            cursor=None,
+            limit=50,
+            allowed_chat_ids={-1001},
+            chat_id=None,
+            with_reactions=False,
+        )
 
     def test_invalid_since_is_400(self, changes_client):
         client, _, set_user, UserContext = changes_client
@@ -306,7 +322,10 @@ class TestChangesFeedEndpoint:
         client, deps, set_user, UserContext = changes_client
         set_user(UserContext(username="m", role="master", allowed_chat_ids=None))
         deps.db.get_recent_changes = AsyncMock(
-            return_value=[{"kind": "deleted", "date": "2026-01-01T00:00:00", "chat": {}, "message_id": 1}]
+            return_value=[
+                {"kind": "deleted", "date": "2026-01-01T00:00:00", "cursor": "abc", "chat": {}, "message_id": 1}
+            ]
         )
         resp = client.get("/api/changes?limit=1")
         assert resp.json()["next_before"] == "2026-01-01T00:00:00"
+        assert resp.json()["next_cursor"] == "abc"
