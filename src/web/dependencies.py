@@ -10,10 +10,13 @@ import logging
 import os
 import secrets
 import time
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from fastapi import Cookie, Depends, HTTPException, Request
+
+from . import oidc
 
 if TYPE_CHECKING:
     from ..config import Config
@@ -341,6 +344,12 @@ AUTH_PROXY_ADMIN_USERS = {u.strip() for u in os.getenv("AUTH_PROXY_ADMIN_USERS",
 AUTH_PROXY_DEFAULT_ACCESS = os.getenv("AUTH_PROXY_DEFAULT_ACCESS", "none").strip().lower()
 _PROXY_AUTH_ENABLED = bool(AUTH_PROXY_HEADER)
 
+# OpenID Connect single sign-on: off unless OIDC_ISSUER, OIDC_CLIENT_ID,
+# OIDC_CLIENT_SECRET and OIDC_REDIRECT_URI are all set. It mints the same
+# session cookie a password login does, so it also needs a password login
+# (AUTH_ENABLED); see oidc_active().
+OIDC_CONFIG = oidc.OIDCConfig.from_env()
+
 ROLE_HIERARCHY = {"super_admin": 4, "master": 3, "admin": 2, "viewer": 1, "token": 0}
 
 
@@ -369,6 +378,20 @@ elif _PROXY_AUTH_ENABLED:
     logger.info(f"Trusted proxy authentication is ENABLED (Header: {AUTH_PROXY_HEADER})")
 else:
     logger.info("Authentication DISABLED (no SUPER_ADMIN_USERNAME/VIEWER_USERNAME set)")
+
+if OIDC_CONFIG and AUTH_ENABLED:
+    logger.info(f"OpenID Connect single sign-on is ENABLED (Issuer: {OIDC_CONFIG.issuer})")
+elif OIDC_CONFIG:
+    logger.warning("OIDC_* is set but single sign-on is OFF: it needs a password login (VIEWER_USERNAME/PASSWORD)")
+elif any(k.startswith("OIDC_") and v.strip() for k, v in os.environ.items()):
+    logger.warning(
+        f"OIDC_* is set but incomplete, single sign-on is OFF; missing: {', '.join(oidc.missing_env_vars())}"
+    )
+
+
+def oidc_active() -> bool:
+    """Single sign-on is served only when configured and a password login exists."""
+    return OIDC_CONFIG is not None and AUTH_ENABLED
 
 
 # ---------------------------------------------------------------------------
@@ -633,11 +656,47 @@ async def _revalidate_all_cached_sessions() -> None:
         logger.info(f"Dropped {len(gone)} cached sessions whose database rows are gone")
 
 
+def _is_configured_master(username: str) -> bool:
+    """Whether the current config still backs a stored ``master`` session for ``username``.
+
+    Backed: the env login names (legacy master rows), trusted-proxy admins (an
+    account hand-off stores their master session) and OIDC admins.
+    """
+    if username in {VIEWER_USERNAME, SUPER_ADMIN_USERNAME} or username in AUTH_PROXY_ADMIN_USERS:
+        return True
+    return OIDC_CONFIG is not None and username in OIDC_CONFIG.admin_users
+
+
+async def _end_unconfigured_master(auth_cookie: str, session: SessionData | None) -> SessionData | None:
+    """The session, or None after ending it when it is a master session the config no longer backs.
+
+    A master session is stored with its role, so taking an identity out of
+    OIDC_ADMIN_USERS would otherwise leave its browsers master until the
+    session expires. Applied only while OIDC is configured, so viewers that do
+    not use single sign-on keep today's session handling exactly. Other roles
+    are untouched: viewer and admin rights are re-read from their accounts.
+    """
+    if OIDC_CONFIG is None or session is None or session.role != "master":
+        return session
+    if _is_configured_master(session.username):
+        return session
+    _sessions.pop(auth_cookie, None)
+    if db:
+        try:
+            await db.delete_session(auth_cookie)
+        except Exception as e:
+            logger.warning(f"Failed to delete an unbacked master session ({type(e).__name__})")
+    if manager is not None:
+        await manager.close_sessions({auth_cookie})
+    logger.info("Ended a master session whose identity is no longer configured as an admin")
+    return None
+
+
 async def _resolve_session(auth_cookie: str) -> SessionData | None:
     """Look up session from in-memory cache, falling back to DB if needed."""
     session = _sessions.get(auth_cookie)
     if session:
-        return await _revalidate_cached_session(auth_cookie, session)
+        return await _end_unconfigured_master(auth_cookie, await _revalidate_cached_session(auth_cookie, session))
 
     if not db:
         return None
@@ -654,7 +713,7 @@ async def _resolve_session(auth_cookie: str) -> SessionData | None:
     if session is None:
         return None
     _sessions[auth_cookie] = session
-    return session
+    return await _end_unconfigured_master(auth_cookie, session)
 
 
 # ---------------------------------------------------------------------------
@@ -662,14 +721,24 @@ async def _resolve_session(auth_cookie: str) -> SessionData | None:
 # ---------------------------------------------------------------------------
 
 
-async def _resolve_proxy_user(proxy_username: str) -> UserContext:
+async def _resolve_proxy_user(
+    proxy_username: str,
+    admin_users: Collection[str] | None = None,
+    default_access: str | None = None,
+    created_by: str = "proxy-auth",
+) -> UserContext:
     """Resolve a trusted proxy-authenticated user to a UserContext.
 
     Admin users (in AUTH_PROXY_ADMIN_USERS) get master role with full access.
     Other users are auto-created as viewer accounts with access determined by
     AUTH_PROXY_DEFAULT_ACCESS (none = no chats until admin grants, all = full access).
+    OIDC logins pass their own admin list, default access and created_by.
     """
-    if proxy_username in AUTH_PROXY_ADMIN_USERS:
+    if admin_users is None:
+        admin_users = AUTH_PROXY_ADMIN_USERS
+    if default_access is None:
+        default_access = AUTH_PROXY_DEFAULT_ACCESS
+    if proxy_username in admin_users:
         return UserContext(username=proxy_username, role="master", allowed_chat_ids=None)
 
     # Look up or auto-create viewer account
@@ -693,19 +762,23 @@ async def _resolve_proxy_user(proxy_username: str) -> UserContext:
 
         # Auto-create with configured default access
         allowed_json = None  # None = all chats
-        if AUTH_PROXY_DEFAULT_ACCESS != "all":
+        if default_access != "all":
             allowed_json = "[]"  # Empty = no chats until admin grants access
         await db.create_viewer_account(
             username=proxy_username,
             password_hash="",
             salt="proxy-auth",
             allowed_chat_ids=allowed_json,
-            created_by="proxy-auth",
+            created_by=created_by,
             is_active=1,
         )
-        logger.info(f"Auto-created proxy-authenticated viewer account: {proxy_username}")
+        if created_by == "proxy-auth":
+            logger.info(f"Auto-created proxy-authenticated viewer account: {proxy_username}")
+        else:
+            # An OIDC identity is an email address by default: keep it out of logs.
+            logger.info(f"Auto-created {created_by} viewer account")
 
-        allowed_set: set[int] | None = None if AUTH_PROXY_DEFAULT_ACCESS == "all" else set()
+        allowed_set: set[int] | None = None if default_access == "all" else set()
         return UserContext(username=proxy_username, role="viewer", allowed_chat_ids=allowed_set)
 
     # No DB — proxy admin users are the only ones that work without DB

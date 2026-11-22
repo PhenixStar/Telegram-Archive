@@ -312,6 +312,13 @@ The **Scope** column shows whether each variable applies to the backup scheduler
 | `VIEWER_PASSWORD` | - | V | Master web viewer password |
 | `ALLOW_ANONYMOUS_VIEWER` | `false` | V | Explicitly allow unauthenticated local viewer mode |
 | `AUTH_SESSION_DAYS` | `30` | V | Days before re-authentication is required |
+| `OIDC_ISSUER` / `OIDC_CLIENT_ID` / `OIDC_CLIENT_SECRET` / `OIDC_REDIRECT_URI` | - | V | Single sign-on with an OpenID Connect provider (authorization code + PKCE). Off unless all four are set and a password login is configured; the redirect URI is `https://<viewer>/api/oidc/callback` |
+| `OIDC_SCOPES` | `openid email profile` | V | Scopes requested from the provider |
+| `OIDC_USERNAME_CLAIM` | `email` | V | ID-token claim that names the user (an explicit `email_verified: false` is refused) |
+| `OIDC_ADMIN_USERS` | - | V | Comma-separated claim values that get the master role; removing one ends their master sessions |
+| `OIDC_USER_MAP` | - | V | `claim=account` pairs attaching a person to an existing viewer account (pointing at the env login name gives master) |
+| `OIDC_DEFAULT_ACCESS` | `none` | V | Chat access of auto-created SSO viewers: `none` or `all` |
+| `OIDC_PROVIDER_NAME` | `single sign-on` | V | Login button label: "Sign in with <name>" |
 | `DISPLAY_CHAT_IDS` | - | V | Restrict viewer to specific chats (comma-separated IDs) |
 | `TRUST_PROXY_HEADERS` | `false` | V | Trust `X-Forwarded-For` / `X-Real-IP` only when your reverse proxy overwrites them |
 | `INTERNAL_PUSH_SECRET` | - | B/V | Shared secret for SQLite backup-to-viewer realtime push over Docker/private networks |

@@ -1206,6 +1206,11 @@
                         </span>
                         <span v-else>Sign in</span>
                     </button>
+                    <a v-if="oidcEnabled" href="/api/oidc/login"
+                        class="login-btn block w-full text-center text-white rounded-xl py-3 font-semibold text-sm tracking-wide"
+                        style="background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.15);">
+                        Sign in with {{ oidcProviderName }}
+                    </a>
                 </form>
 
                 <!-- Footer -->
@@ -4876,6 +4881,8 @@
                 const loadNewerSentinel = ref(null)
                 const isAuthenticated = ref(false)
                 const authRequired = ref(false)
+                const oidcEnabled = ref(false)
+                const oidcProviderName = ref('single sign-on')
                 const authCheckFailed = ref(false)  // True if auth check request failed
                 const loadingAuth = ref(true)
                 const loginForm = ref({ username: '', password: '' })
@@ -6834,6 +6841,29 @@
                             userRole.value = data.role || ''
                             currentUsername.value = data.username || ''
                             noDownload.value = !!data.no_download
+                            oidcEnabled.value = !!data.oidc_enabled
+                            if (data.oidc_provider_name) oidcProviderName.value = data.oidc_provider_name
+
+                            // A failed single sign-on lands back here with a fixed code; show it once.
+                            const ssoParams = new URLSearchParams(window.location.search)
+                            const ssoError = ssoParams.get('sso_error')
+                            if (ssoError) {
+                                ssoParams.delete('sso_error')
+                                const rest = ssoParams.toString()
+                                window.history.replaceState(null, '', window.location.pathname + (rest ? '?' + rest : '') + window.location.hash)
+                                if (!isAuthenticated.value && authRequired.value) {
+                                    loginError.value = {
+                                        cancelled: 'Single sign-on was not completed.',
+                                        expired: 'Single sign-on session expired, please try again.',
+                                        invalid_token: 'The single sign-on provider returned an unusable answer.',
+                                        refused: 'This account is not allowed to sign in here.',
+                                        disabled: 'This account is disabled.',
+                                        rate_limited: 'Too many attempts. Try again later.',
+                                        provider_unavailable: 'The single sign-on provider is unavailable, try again shortly.',
+                                        unavailable: 'Sign-in is unavailable right now, try again shortly.',
+                                    }[ssoError] || 'Single sign-on failed.'
+                                }
+                            }
                             console.log('[DEBUG] authRequired:', authRequired.value, 'isAuthenticated:', isAuthenticated.value)
 
                             // Account switch hand-off (#handoff=<ticket>): the archive of another
@@ -7609,10 +7639,18 @@
                 }
 
                 const performLogout = async () => {
+                    let providerLogoutUrl = null
                     try {
-                        await fetch('/api/logout', { method: 'POST', credentials: 'include' })
+                        const res = await fetch('/api/logout', { method: 'POST', credentials: 'include' })
+                        providerLogoutUrl = (await res.json()).logout_url || null
                     } catch (e) { /* ignore */ }
                     stopWebSocket()
+                    if (providerLogoutUrl) {
+                        // A single sign-on session: end the provider's session too, which then
+                        // sends the browser back to the viewer's sign-in page.
+                        window.location.assign(providerLogoutUrl)
+                        return
+                    }
                     isAuthenticated.value = false
                     userRole.value = ''
                     currentUsername.value = ''
@@ -11338,6 +11376,8 @@
                     loadingAuth,
                     loginForm,
                     loginError,
+                    oidcEnabled,
+                    oidcProviderName,
                     performLogin,
                     // Admin (v7.0.0) + Role hierarchy (v11.0)
                     userRole,
