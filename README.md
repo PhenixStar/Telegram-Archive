@@ -319,6 +319,9 @@ The **Scope** column shows whether each variable applies to the backup scheduler
 | `OIDC_USERNAME_CLAIM` | `email` | V | ID-token claim that names the user; lowercased except `sub` and `oid`. With `email`, the token must carry `email_verified: true` |
 | `OIDC_ALLOW_UNVERIFIED_EMAIL` | `false` | V | Accept an email identity whose token omits `email_verified` (for Cloudflare Access, which never sends it); an explicit `false` is always refused |
 | `OIDC_ADMIN_USERS` | - | V | Comma-separated claim values that get the master role; removing one ends their master sessions |
+| `OIDC_ADMIN_GROUPS` | - | V | Comma-separated provider group names whose members get the master role, alongside `OIDC_ADMIN_USERS` (Authentik's admin group: `authentik Admins`). Compared exactly, case-sensitive |
+| `OIDC_GROUPS_CLAIM` | `groups` | V | ID-token claim that lists the user's groups (Authentik sends `groups` with the `profile` scope) |
+| `OIDC_GROUP_SESSION_HOURS` | `12` | V | Hours a master session granted by a group lasts before the person must sign in again |
 | `OIDC_USER_MAP` | - | V | `claim=account` pairs attaching a person to an existing viewer account (pointing at the env login name gives master) |
 | `OIDC_DEFAULT_ACCESS` | `none` | V | Chat access of auto-created SSO viewers: `none` or `all` |
 | `OIDC_PROVIDER_NAME` | `single sign-on` | V | Login button label: "Sign in with <name>" |
@@ -339,6 +342,8 @@ The **Scope** column shows whether each variable applies to the backup scheduler
 | `VAPID_CONTACT` | `mailto:admin@example.com` | V | Contact email included in Web Push requests |
 
 > **Single sign-on with several archives behind the account router:** an account hand-off carries the master role to the other archive, which keeps it only while its own config backs that name. Give every archive the same `OIDC_ADMIN_USERS` and `AUTH_PROXY_ADMIN_USERS`. Removing an identity from `OIDC_ADMIN_USERS` ends its master sessions on their next request; removing an `OIDC_USER_MAP` entry that points at the env login name does not, so end those sessions in **Admin → Sessions**.
+
+> **Master from a provider group:** with `OIDC_ADMIN_GROUPS=authentik Admins`, anyone the ID token lists in that group signs in as master. The viewer cannot ask the provider again, so removing a person from the group in Authentik takes effect at their next sign-in, or when their session ends: a group-granted master session lasts at most `OIDC_GROUP_SESSION_HOURS` (12 by default), so a removed admin loses master within that time. Removing the group from `OIDC_ADMIN_GROUPS` ends such sessions on their next request. Which group granted a session is kept in the viewer's memory only, so after a viewer restart, and on another archive reached by account hand-off, a group-granted admin signs in with single sign-on again.
 
 ### Chat Filtering
 

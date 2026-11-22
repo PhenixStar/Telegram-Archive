@@ -46,11 +46,16 @@ _OIDC_CREATED_BY = "oidc"
 _REFUSED = "This identity is not allowed to sign in"
 
 
-async def resolve_oidc_user(cfg: oidc.OIDCConfig, identity: str) -> UserContext:
+async def resolve_oidc_user(
+    cfg: oidc.OIDCConfig, identity: str, admin_groups: frozenset[str] = frozenset()
+) -> UserContext:
     """Map a verified OIDC identity onto a viewer user.
 
-    Master only for an identity in OIDC_ADMIN_USERS, or one OIDC_USER_MAP
-    points at an env login name (SUPER_ADMIN_USERNAME / VIEWER_USERNAME); the
+    Master only for an identity in OIDC_ADMIN_USERS, one OIDC_USER_MAP points
+    at an env login name (SUPER_ADMIN_USERNAME / VIEWER_USERNAME), or one whose
+    ID token names a group of OIDC_ADMIN_GROUPS (``admin_groups``, from
+    ``oidc.admin_groups_from_claims``); only that last master carries the
+    granting groups, so its session is judged by them. The
     fork's super_admin role is never granted by SSO. Everyone else is a restricted viewer,
     auto-created with OIDC_DEFAULT_ACCESS. An unmapped identity may only reach
     an account OIDC itself created: it can never adopt a password account, the
@@ -66,6 +71,10 @@ async def resolve_oidc_user(cfg: oidc.OIDCConfig, identity: str) -> UserContext:
                 return UserContext(username=env_name, role="master", allowed_chat_ids=None)
     if identity in cfg.admin_users:
         return UserContext(username=identity, role="master", allowed_chat_ids=None)
+    if admin_groups:
+        return UserContext(
+            username=identity, role="master", allowed_chat_ids=None, oidc_admin_groups=frozenset(admin_groups)
+        )
 
     name = mapped or identity
     if mapped is None:
@@ -207,12 +216,13 @@ async def oidc_callback(
         id_token = await oidc.exchange_code(meta, cfg, code, pending["verifier"])
         claims = oidc.validate_id_token(id_token, cfg.issuer, cfg, pending["nonce"])
         identity = oidc.identity_from_claims(claims, cfg)
+        admin_groups = oidc.admin_groups_from_claims(claims, cfg)
     except oidc.OIDCError as e:
         logger.warning(f"OIDC login failed from {client_ip}: {e}")
         return await _refuse("invalid_token")
 
     try:
-        user = await resolve_oidc_user(cfg, identity)
+        user = await resolve_oidc_user(cfg, identity, admin_groups)
     except HTTPException as e:
         # The identity is an email address by default, so it stays out of the log.
         logger.warning("OIDC login refused for a configured identity")
@@ -232,7 +242,12 @@ async def oidc_callback(
         user.allowed_chat_ids,
         no_download=user.no_download,
         allowed_profile_ids=user.allowed_profile_ids,
+        oidc_admin_groups=user.oidc_admin_groups,
     )
+    # A group-granted master session ends at OIDC_GROUP_SESSION_HOURS, so its cookie does too.
+    max_age = deps.AUTH_SESSION_SECONDS
+    if user.oidc_admin_groups is not None:
+        max_age = min(max_age, cfg.group_session_seconds)
     secure = deps._get_secure_cookies(request)
     response = RedirectResponse("/", status_code=302)
     response.set_cookie(
@@ -241,7 +256,7 @@ async def oidc_callback(
         httponly=True,
         secure=secure,
         samesite="lax",
-        max_age=deps.AUTH_SESSION_SECONDS,
+        max_age=max_age,
     )
     # Marks this browser's session as single sign-on, so logout knows to end
     # the provider's session too. It carries nothing secret.
@@ -251,7 +266,7 @@ async def oidc_callback(
         httponly=True,
         secure=secure,
         samesite="lax",
-        max_age=deps.AUTH_SESSION_SECONDS,
+        max_age=max_age,
         path=_SESSION_MARKER_PATH,
     )
     response.delete_cookie(STATE_COOKIE_NAME, path=_STATE_COOKIE_PATH)

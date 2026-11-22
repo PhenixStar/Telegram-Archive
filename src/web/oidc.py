@@ -36,10 +36,14 @@ _CLOCK_SKEW_SECONDS = 60
 _MAX_IDENTITY_LENGTH = 254
 _DEFAULT_SCOPES = "openid email profile"
 _DEFAULT_PROVIDER_NAME = "single sign-on"
+_DEFAULT_GROUPS_CLAIM = "groups"
+_DEFAULT_GROUP_SESSION_HOURS = 12.0
 REQUIRED_ENV_VARS = ("OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET", "OIDC_REDIRECT_URI")
 # Set to their defaults by docker-compose on every deploy, so their presence
 # alone does not mean the operator tried to configure OIDC.
-_ALWAYS_SET_ENV_VARS = frozenset({"OIDC_SCOPES", "OIDC_USERNAME_CLAIM", "OIDC_DEFAULT_ACCESS"})
+_ALWAYS_SET_ENV_VARS = frozenset(
+    {"OIDC_SCOPES", "OIDC_USERNAME_CLAIM", "OIDC_DEFAULT_ACCESS", "OIDC_GROUPS_CLAIM", "OIDC_GROUP_SESSION_HOURS"}
+)
 # Opaque provider ids: case is significant, so they are compared as sent.
 CASE_SENSITIVE_CLAIMS = frozenset({"sub", "oid"})
 _STATE_KEY_LABEL = b"oidc-state-v1"
@@ -71,6 +75,16 @@ def _env_flag(name: str) -> bool:
     return os.getenv(name, "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _env_hours(name: str, default: float) -> float:
+    """A positive, finite number of hours; anything else falls back to ``default``."""
+    raw = os.getenv(name, "").strip()
+    try:
+        hours = float(raw) if raw else default
+    except ValueError:
+        return default
+    return hours if math.isfinite(hours) and hours > 0 else default
+
+
 @dataclass(frozen=True)
 class OIDCConfig:
     issuer: str
@@ -87,6 +101,13 @@ class OIDCConfig:
     # Accept an email claim whose email_verified is absent (Cloudflare Access
     # never sends it). An explicit false is refused either way.
     allow_unverified_email: bool = False
+    # Provider groups whose members get master (compared exactly, case-sensitive),
+    # the claim that lists them, and how long a master session granted by a
+    # group may last: the provider cannot be asked again, so this caps how long
+    # an admin removed from the group keeps master.
+    admin_groups: frozenset[str] = field(default_factory=frozenset)
+    groups_claim: str = _DEFAULT_GROUPS_CLAIM
+    group_session_hours: float = _DEFAULT_GROUP_SESSION_HOURS
 
     @classmethod
     def from_env(cls) -> OIDCConfig | None:
@@ -111,12 +132,20 @@ class OIDCConfig:
             default_access=os.getenv("OIDC_DEFAULT_ACCESS", "none").strip().lower(),
             provider_name=os.getenv("OIDC_PROVIDER_NAME", "").strip()[:64] or _DEFAULT_PROVIDER_NAME,
             allow_unverified_email=_env_flag("OIDC_ALLOW_UNVERIFIED_EMAIL"),
+            admin_groups=frozenset(_csv(os.getenv("OIDC_ADMIN_GROUPS", ""), lower=False)),
+            groups_claim=os.getenv("OIDC_GROUPS_CLAIM", "").strip() or _DEFAULT_GROUPS_CLAIM,
+            group_session_hours=_env_hours("OIDC_GROUP_SESSION_HOURS", _DEFAULT_GROUP_SESSION_HOURS),
         )
 
     @property
     def state_key(self) -> str:
         """Key for the login-state cookie, derived so the raw client secret never signs anything we hand out."""
         return hmac.new(self.client_secret.encode(), _STATE_KEY_LABEL, hashlib.sha256).hexdigest()
+
+    @property
+    def group_session_seconds(self) -> int:
+        """Lifetime of a master session granted by an admin group, in seconds."""
+        return max(1, int(self.group_session_hours * 3600))
 
 
 def missing_env_vars() -> list[str]:
@@ -364,6 +393,19 @@ def identity_from_claims(claims: dict[str, object], cfg: OIDCConfig) -> str:
     if len(identity) > _MAX_IDENTITY_LENGTH or not identity.isprintable():
         raise OIDCError(f"ID token '{cfg.username_claim}' claim is not a usable username")
     return identity
+
+
+def admin_groups_from_claims(claims: dict[str, object], cfg: OIDCConfig) -> frozenset[str]:
+    """The OIDC_ADMIN_GROUPS this ID token's groups claim names (empty when none).
+
+    The claim is a list of group names (Authentik, Keycloak) or a single name.
+    Names are trimmed and compared exactly; anything that is not a string is ignored.
+    """
+    if not cfg.admin_groups:
+        return frozenset()
+    value = claims.get(cfg.groups_claim)
+    names = [value] if isinstance(value, str) else value if isinstance(value, list) else []
+    return frozenset(name.strip() for name in names if isinstance(name, str)) & cfg.admin_groups
 
 
 def end_session_url(meta: dict, cfg: OIDCConfig) -> str | None:

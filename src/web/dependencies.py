@@ -406,6 +406,8 @@ class UserContext:
     allowed_chat_ids: set[int] | None = None
     no_download: bool = False
     allowed_profile_ids: list[str] | None = None
+    # Set when single sign-on granted master through OIDC_ADMIN_GROUPS: the groups that did.
+    oidc_admin_groups: frozenset[str] | None = None
 
 
 @dataclass
@@ -419,6 +421,11 @@ class SessionData:
     created_at: float = field(default_factory=time.time)
     last_accessed: float = field(default_factory=time.time)
     validated_at: float = field(default_factory=time.time)  # last time its database row was seen
+    # The OIDC_ADMIN_GROUPS that granted this master session, or None when it
+    # was not granted by a group. Kept in memory only (viewer_sessions has no
+    # column for it): a row reloaded after a restart has none, so a master
+    # session backed by nothing but a group is ended and its holder signs in again.
+    oidc_admin_groups: frozenset[str] | None = None
 
 
 _sessions: dict[str, SessionData] = {}
@@ -475,6 +482,7 @@ async def _create_session(
     no_download: bool = False,
     source_token_id: int | None = None,
     allowed_profile_ids: list[str] | None = None,
+    oidc_admin_groups: frozenset[str] | None = None,
 ) -> str:
     """Create a new session, evicting oldest if user exceeds max sessions."""
     user_sessions = [(k, v) for k, v in _sessions.items() if v.username == username]
@@ -499,6 +507,7 @@ async def _create_session(
         source_token_id=source_token_id,
         created_at=now,
         last_accessed=now,
+        oidc_admin_groups=oidc_admin_groups,
     )
 
     if db:
@@ -631,6 +640,11 @@ async def _revalidate_all_cached_sessions() -> None:
     the periodic sweep checks every stale entry against one read of the table
     and closes the sockets of those whose rows are gone.
     """
+    # A browser holding only a WebSocket must lose a group-granted master
+    # session at its time limit too, not only at its next request.
+    for token, session in list(_sessions.items()):
+        if session.oidc_admin_groups is not None:
+            await _end_unconfigured_master(token, session)
     if not db:
         return
     cutoff = time.time() - _SESSION_REVALIDATE_SECONDS
@@ -656,6 +670,19 @@ async def _revalidate_all_cached_sessions() -> None:
         logger.info(f"Dropped {len(gone)} cached sessions whose database rows are gone")
 
 
+def _group_master_backed(session: SessionData) -> bool:
+    """Whether a master session granted by an admin group may go on.
+
+    Only while a group that granted it is still in OIDC_ADMIN_GROUPS, and for
+    at most OIDC_GROUP_SESSION_HOURS: the provider is not asked again, so the
+    limit is how long an admin removed from the group keeps master.
+    """
+    cfg = OIDC_CONFIG
+    if cfg is None or not session.oidc_admin_groups or not (session.oidc_admin_groups & cfg.admin_groups):
+        return False
+    return time.time() - session.created_at <= cfg.group_session_seconds
+
+
 def _is_configured_master(username: str) -> bool:
     """Whether the current config still backs a stored ``master`` session for ``username``.
 
@@ -675,10 +702,15 @@ async def _end_unconfigured_master(auth_cookie: str, session: SessionData | None
     session expires. Applied only while OIDC is configured, so viewers that do
     not use single sign-on keep today's session handling exactly. Other roles
     are untouched: viewer and admin rights are re-read from their accounts.
+    A session granted by an admin group is judged by its groups and its time
+    limit alone (``_group_master_backed``), never by its name.
     """
     if OIDC_CONFIG is None or session is None or session.role != "master":
         return session
-    if _is_configured_master(session.username):
+    if session.oidc_admin_groups is not None:
+        if _group_master_backed(session):
+            return session
+    elif _is_configured_master(session.username):
         return session
     _sessions.pop(auth_cookie, None)
     if db:
@@ -688,7 +720,10 @@ async def _end_unconfigured_master(auth_cookie: str, session: SessionData | None
             logger.warning(f"Failed to delete an unbacked master session ({type(e).__name__})")
     if manager is not None:
         await manager.close_sessions({auth_cookie})
-    logger.info("Ended a master session whose identity is no longer configured as an admin")
+    if session.oidc_admin_groups is not None:
+        logger.info("Ended a master session granted by an admin group (group removed or time limit reached)")
+    else:
+        logger.info("Ended a master session whose identity is no longer configured as an admin")
     return None
 
 
