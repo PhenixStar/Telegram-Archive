@@ -1,6 +1,7 @@
 """Data extraction mixin for TelegramBackup."""
 
 import logging
+import os
 import re
 
 from telethon.tl.types import (
@@ -19,15 +20,21 @@ from telethon.tl.types import (
 from telethon.utils import get_peer_id
 
 from .db.adapter_media import MEDIA_REPLACED, MEDIA_SUPERSEDED
+from .map_preview import fetch_map_preview, map_point, map_preview_stem, map_previews_on_capture
 from .message_utils import (
+    MAP_NOT_SERVED_REASON,
+    MAP_PREVIEW_TYPES,
     extract_extended_media_details,
     extract_poll_state,
     extract_webpage_preview,
+    is_map_preview_name,
     media_file_id,
     media_read_date,
     message_edit_hide,
+    message_seen_at,
     sender_display_name,
     serialize_message_entity,
+    utcnow_naive,
 )
 from .rich_message import render_rich_message, rich_message_of, rich_message_payload
 from .telegram_stall_guard import TELEGRAM_CALL_TIMEOUT_SECONDS, with_call_timeout
@@ -394,7 +401,8 @@ class BackupExtractionMixin:
             # Stored in raw_data like polls already are, so the viewer can render
             # a typed chip without a media row that would look like a pending
             # download.
-            extended_media = extract_extended_media_details(message.media)
+            extended_media = extract_extended_media_details(message.media, seen_at=message_seen_at(message))
+            extended_kind = None
             if extended_media is not None:
                 extended_kind, extended_details = extended_media
                 message_data["raw_data"][extended_kind] = extended_details
@@ -403,6 +411,26 @@ class BackupExtractionMixin:
             # v6.0.0: Poll type is detected by presence of raw_data['poll']
             if isinstance(message.media, MessageMediaPoll):
                 message_data["raw_data"]["poll"] = extract_poll_state(message.media.poll, message.media.results)
+
+            elif extended_kind in MAP_PREVIEW_TYPES and self.config.should_download_media_for_chat(chat_id):
+                # A location, a venue or a live location has no file to
+                # download: its payload is in raw_data above. Its media row holds
+                # the map picture Telegram draws for the point, when there is one.
+                media_result = await self._location_media_row(message, chat_id, extended_kind)
+                if media_result:
+                    message_data["_media_data"] = media_result
+
+            elif extended_kind == "contact" and self.config.should_download_media_for_chat(chat_id):
+                # A shared contact is its payload (raw_data above). Telethon would
+                # "download" it as a vCard file beside the chat's media; the row
+                # stays metadata-only instead, as for every other payload kind.
+                message_data["_media_data"] = {
+                    "id": f"{chat_id}_{message.id}_contact",
+                    "type": "contact",
+                    "message_id": message.id,
+                    "chat_id": chat_id,
+                    "downloaded": False,
+                }
 
             elif self.config.should_download_media_for_chat(chat_id):
                 # v6.0.0: Download media and store data for later insertion
@@ -500,6 +528,94 @@ class BackupExtractionMixin:
             "no edit that replaced it (%d so far)",
             self.superseded_media_skipped,
         )
+
+    async def _location_media_row(self, message: Message, chat_id: int, kind: str) -> dict | None:
+        """The media row of a location, a venue or a live location, or None to write none.
+
+        A plain location keeps the metadata-only row it always had; a venue
+        and a live location get a row only to hold a map picture or the mark
+        that Telegram serves none (``MAP_NOT_SERVED_REASON``). The picture is
+        fetched (``_map_preview``) only with FETCH_MAP_PREVIEWS on; otherwise
+        ``backfill-payloads`` fetches it. A row that already holds its picture
+        is not written again (None), so a re-read never drops it; a live
+        location that moved gets the picture of its new point, and the earlier
+        picture stays on disk.
+        """
+        media_id = f"{chat_id}_{message.id}_{kind}"
+        row = {"id": media_id, "type": kind, "message_id": message.id, "chat_id": chat_id, "downloaded": False}
+        existing = await self.db.get_media_for_message(chat_id, message.id)
+        if isinstance(existing, dict) and existing.get("type") == kind:
+            stored = existing.get("file_path")
+            if is_map_preview_name(stored):
+                if not self._live_point_moved(message.media, kind, stored):
+                    return None
+            elif kind != "geo":
+                # A venue or live location row is a picture or a not-served mark:
+                # without a fetch there is nothing new to write on it.
+                if not map_previews_on_capture():
+                    return None
+        if not map_previews_on_capture():
+            return row if kind == "geo" else None
+        result = await self._map_preview(message.media, chat_id)
+        status = result.get("status")
+        if status == "saved":
+            row.update(
+                {
+                    "file_name": result["file_name"],
+                    "file_path": result["file_path"],
+                    "file_size": result["file_size"],
+                    "mime_type": result["mime_type"],
+                    "width": result["width"],
+                    "height": result["height"],
+                    "downloaded": True,
+                    "download_date": utcnow_naive(),
+                }
+            )
+            return row
+        if status in ("not_served", "no_point"):
+            row["skip_reason"] = MAP_NOT_SERVED_REASON
+            return row
+        # An error or a paused run: a venue or live location keeps no row, so
+        # backfill-payloads lists it again.
+        return row if kind == "geo" else None
+
+    @staticmethod
+    def _live_point_moved(media: object, kind: str, stored_path: str) -> bool:
+        """True when a live location now shows another point than its stored picture."""
+        if kind != "geo_live":
+            return False
+        point = map_point(media)
+        if point is None:
+            return False
+        stem, _extension = os.path.splitext(os.path.basename(stored_path))
+        return map_preview_stem(point[0], point[1]) != stem
+
+    async def _map_preview(self, media: object, chat_id: int) -> dict:
+        """``fetch_map_preview`` for one location, until a FloodWait pauses map pictures for this run.
+
+        A FloodWait longer than FLOOD_SLEEP_THRESHOLD stops the pictures for the
+        rest of the run, so a backup never stalls on maps; the rows get their
+        picture from ``backfill-payloads`` later.
+        """
+        if getattr(self, "_map_previews_paused", False):
+            return {"status": "paused"}
+        try:
+            threshold = int(os.getenv("FLOOD_SLEEP_THRESHOLD", "60"))
+        except ValueError:
+            threshold = 60
+        result = await fetch_map_preview(
+            self.client,
+            media,
+            os.path.join(self.config.media_path, str(chat_id)),
+            flood_sleep_threshold=max(threshold, 0),
+        )
+        if result.get("status") == "flood":
+            self._map_previews_paused = True
+            logger.warning(
+                f"Map pictures paused for this run after a FloodWait of {result.get('seconds', 0)}s; "
+                "backfill-payloads fetches the rest"
+            )
+        return result
 
     def _extract_chat_data(self, entity, is_archived: bool = False) -> dict:
         """Extract chat data from entity.

@@ -54,6 +54,7 @@ from .folder_utils import (
     resolve_folder_member_ids,
     resolve_include_folder_chat_ids,
 )
+from .map_preview import map_point
 from .media_errors import is_media_location_error
 from .media_integrity import (
     PRESENT,
@@ -66,14 +67,23 @@ from .media_integrity import (
     visible_media_root,
 )
 from .message_utils import (
+    MAP_NOT_SERVED_REASON,
+    MAP_PREVIEW_TYPES,
     METADATA_ONLY_MEDIA_TYPES,
+    PAYLOAD_BACKFILL_TYPES,
+    VCARD_MAX_BYTES,
     broken_shared_link_target,
+    contact_payload_from_vcard,
+    extract_extended_media_details,
     extract_media_poll,
     extract_webpage_preview,
+    is_map_preview_name,
     media_file_id,
     media_read_date,
     message_edit_hide,
     message_formatting,
+    message_seen_at,
+    payload_has_point,
     place_copy,
     utcnow_naive,
 )
@@ -133,6 +143,9 @@ BACKOFF_MAX_SECONDS = _get_float_env("BACKOFF_MAX_SECONDS", 300.0)
 # pause between two calls, so a long run stays well under the flood limits.
 DETAILS_BACKFILL_BATCH = 100
 DETAILS_BACKFILL_PAUSE_SECONDS = 1.0
+# backfill-payloads rides on the same batches and pause, and fetches at most
+# this many map pictures per run; the rest are counted as deferred.
+MAP_PREVIEW_BACKFILL_MAX_PER_RUN = 500
 # Bounded re-fetch+retry for transient media errors (expired reference / location
 # unavailable). After this many download attempts the item is left for the next
 # scheduled backup run instead of being retried indefinitely.
@@ -2407,6 +2420,535 @@ class TelegramBackup(BackupMediaMixin, BackupExtractionMixin):
             return
         edits["hidden" if edit_hide else "shown"] += 1
 
+    # ------------------------------------------------------------------
+    # backfill-payloads: locations, venues, live locations and contacts
+    # ------------------------------------------------------------------
+
+    async def backfill_payloads(self, chat_id: int | None = None, apply: bool = False) -> dict:
+        """Re-read from Telegram the location and contact payloads and map pictures older rows lack.
+
+        Messages archived before these payloads were kept have a ``geo`` or
+        ``contact`` media row and no ``raw_data`` key, so the viewer cannot
+        draw their card. This asks Telegram for those messages again, in
+        batches of ``DETAILS_BACKFILL_BATCH`` with a pause between calls, and
+        adds only the missing key (``_add_missing_raw_data_keys``): text,
+        dates, reactions and every key already there stay as they are.
+
+        On the same reads, a location, a venue or a live location with a point
+        and no map picture gets its picture (``_backfill_map``), at most
+        ``MAP_PREVIEW_BACKFILL_MAX_PER_RUN`` per run and only where
+        DOWNLOAD_MEDIA and SKIP_MEDIA_CHAT_IDS let the backup fetch media and
+        the media folder is visibly there; the rest are counted as deferred.
+        A contact row's leftover vCard path is cleared once its content is in
+        raw_data, read from Telegram or, when Telegram no longer serves it,
+        from the vCard file itself (``_leftover_path_action``). Files on disk
+        are never touched.
+
+        Explicit only: never run by a backup, the scheduler or a migration.
+        Without ``apply`` it reads and counts but writes nothing and fetches no
+        picture. The rows still missing something are the work list, so an
+        interrupted run resumes by running again and a second run adds nothing
+        new. A FloodWait that ``call_with_flood_retry`` (or a map picture)
+        could not sleep out stops the run (``flood_wait_seconds``). Counts only
+        are logged: a location or a phone number is message content.
+        """
+        groups = await self._payload_backfill_rows(chat_id)
+        summary = _empty_payload_backfill_summary()
+        kinds, maps = summary["kinds"], summary["maps"]
+        prefix = "" if apply else "[DRY RUN] "
+        logger.info(f"{prefix}Backfilling location and contact payloads across {len(groups)} chat(s)...")
+        media_root = visible_media_root(self.config.media_path)
+        if media_root is None:
+            logger.warning(
+                f"{prefix}The media folder is missing, unreadable or empty here; every leftover path is kept "
+                "and no map picture is fetched"
+            )
+        self._map_previews_paused = False
+        self._map_backfill_attempts = 0
+        # Rows read this run that may fetch a picture: a row listed only for
+        # its picture is read only while this is under the cap.
+        map_slots_taken = 0
+        first_call = True
+
+        for chat in sorted(groups):
+            if summary["flood_wait_seconds"]:
+                break
+            rows = groups[chat]
+            maps_allowed = media_root is not None and bool(self.config.should_download_media_for_chat(chat))
+            if not maps_allowed:
+                if media_root is None:
+                    # Left for a run that can store them: deferred, never "done".
+                    maps["deferred"] += sum(1 for row in rows if row["needs_map"])
+                rows = [row for row in rows if not row["has_payload"] or row["file_path"]]
+                for row in rows:
+                    row["needs_map"] = False
+            if not rows:
+                continue
+            summary["chats_scanned"] += 1
+            for row in rows:
+                row["maps_allowed"] = maps_allowed
+                if row["has_payload"] and row["file_path"]:
+                    kinds[row["type"]]["already_present"] += 1
+            to_read: dict[int, list[dict]] = {}
+            for row in rows:
+                map_only = row["has_payload"] and not row["file_path"] and row["needs_map"]
+                if map_only and map_slots_taken >= MAP_PREVIEW_BACKFILL_MAX_PER_RUN:
+                    maps["deferred"] += 1
+                    continue
+                if maps_allowed and (row["needs_map"] or (not row["has_payload"] and row["type"] in MAP_PREVIEW_TYPES)):
+                    map_slots_taken += 1
+                if not row["has_payload"] or row["needs_map"]:
+                    to_read.setdefault(row["message_id"], []).append(row)
+
+            # Message ids Telegram never answered for: their paths stay this run.
+            unanswered: set[int] = set()
+            if to_read:
+                ids = sorted(to_read)
+                entity = None
+                try:
+                    entity = await call_with_flood_retry(self.client.get_entity, chat)
+                except (FloodWaitError, FloodPremiumWaitError) as e:
+                    summary["flood_wait_seconds"] = e.seconds
+                    break
+                except (
+                    ChannelPrivateError,
+                    ChatForbiddenError,
+                    ChatIdInvalidError,
+                    PeerIdInvalidError,
+                    UserBannedInChannelError,
+                ) as e:
+                    # A refusal: Telegram answered that it no longer serves this chat.
+                    summary["chats_unavailable"] += 1
+                    for listed in to_read.values():
+                        for row in listed:
+                            if not row["has_payload"]:
+                                kinds[row["type"]]["not_served"] += 1
+                            elif row["needs_map"]:
+                                maps["not_served"] += 1
+                    logger.warning(f"A chat is no longer served by Telegram ({type(e).__name__}); skipped")
+                except Exception as e:
+                    summary["errors"] += 1
+                    unanswered.update(ids)
+                    logger.warning(f"Could not reach a chat ({type(e).__name__}); its rows stay for the next run")
+                if entity is not None:
+                    for start in range(0, len(ids), DETAILS_BACKFILL_BATCH):
+                        batch = ids[start : start + DETAILS_BACKFILL_BATCH]
+                        if not first_call:
+                            await asyncio.sleep(DETAILS_BACKFILL_PAUSE_SECONDS)
+                        first_call = False
+                        try:
+                            messages = await call_with_flood_retry(self.client.get_messages, entity, ids=batch)
+                        except (FloodWaitError, FloodPremiumWaitError) as e:
+                            summary["flood_wait_seconds"] = e.seconds
+                            unanswered.update(ids[start:])
+                            break
+                        except Exception as e:
+                            # The rows stay on the work list for the next run.
+                            summary["errors"] += 1
+                            unanswered.update(batch)
+                            logger.warning(f"Could not read a batch of messages ({type(e).__name__})")
+                            continue
+                        # Matched by id, never by position.
+                        by_id = {getattr(m, "id", None): m for m in messages or [] if m is not None}
+                        for message_id in batch:
+                            message = by_id.get(message_id)
+                            for row in to_read[message_id]:
+                                listed_for_payload = not row["has_payload"]
+                                if listed_for_payload:
+                                    await self._backfill_payload(chat, row, message, apply, kinds)
+                                if row["maps_allowed"] and not summary["flood_wait_seconds"]:
+                                    await self._backfill_map(chat, row, message, apply, summary, listed_for_payload)
+                        if summary["flood_wait_seconds"]:
+                            # A map picture met a FloodWait too long to sleep out:
+                            # the batches not read keep their paths.
+                            unanswered.update(ids[start + len(batch) :])
+                            break
+
+            for row in rows:
+                if not row["file_path"] or row["message_id"] in unanswered:
+                    continue
+                await self._settle_leftover_path(chat, row, media_root, apply, summary)
+
+        if summary["flood_wait_seconds"]:
+            logger.warning(
+                f"{prefix}Payload backfill stopped after a FloodWait of {summary['flood_wait_seconds']}s; run again later"
+            )
+        filled = sum(k["filled"] for k in kinds.values())
+        not_served = sum(k["not_served"] for k in kinds.values())
+        logger.info(
+            f"{prefix}Payload backfill done: {filled} filled, {not_served} not served by Telegram, "
+            f"{summary['chats_unavailable']} chat(s) unavailable, {summary['paths_cleared']} leftover path(s) "
+            f"cleared, {summary['paths_kept']} kept, {summary['errors']} error(s); map pictures: "
+            f"{maps['saved']} saved, {maps['not_served']} not served, {maps['no_point']} with no point, "
+            f"{maps['deferred']} deferred, {maps['errors']} error(s)"
+        )
+        return summary
+
+    async def _backfill_payload(self, chat: int, row: dict, message: object | None, apply: bool, kinds: dict) -> None:
+        """Add the payload Telegram returned for one listed media row, and count it."""
+        media = getattr(message, "media", None) if message is not None else None
+        built = extract_extended_media_details(media, seen_at=message_seen_at(message)) if media is not None else None
+        if built is None or built[0] != row["type"]:
+            kinds[row["type"]]["not_served"] += 1
+            return
+        key, payload = built
+        added = True
+        if apply:
+            added = await self._add_missing_raw_data_keys(chat, row["message_id"], {key: payload})
+        kinds[row["type"]]["filled" if added else "already_present"] += 1
+        row["has_payload"] = True
+
+    async def _backfill_map(
+        self, chat: int, row: dict, message: object | None, apply: bool, summary: dict, listed_for_payload: bool
+    ) -> None:
+        """Fetch and store the map picture of one listed location row, and count it.
+
+        Only for a location, a venue or a live location that holds its payload
+        now and no picture yet, read back as the same kind. The picture goes on
+        the row as its file (``insert_media``), which also takes the place of a
+        leftover path. A row read only for its payload that Telegram did not
+        serve is already counted there.
+        """
+        maps = summary["maps"]
+        if row["type"] not in MAP_PREVIEW_TYPES or is_map_preview_name(row.get("file_name")) or not row["has_payload"]:
+            return
+        media = getattr(message, "media", None) if message is not None else None
+        built = extract_extended_media_details(media) if media is not None else None
+        if built is None or built[0] != row["type"]:
+            if not listed_for_payload:
+                maps["not_served"] += 1
+                await self._mark_map_not_served(chat, row, apply)
+            return
+        if map_point(media) is None:
+            maps["no_point"] += 1
+            await self._mark_map_not_served(chat, row, apply)
+            return
+        attempted = self._map_backfill_attempts
+        if attempted >= MAP_PREVIEW_BACKFILL_MAX_PER_RUN:
+            maps["deferred"] += 1
+            return
+        self._map_backfill_attempts = attempted + 1
+        if not apply:
+            maps["saved"] += 1
+            return
+        if attempted:
+            await asyncio.sleep(DETAILS_BACKFILL_PAUSE_SECONDS)
+        result = await self._map_preview(media, chat)
+        status = result.get("status")
+        if status in ("flood", "paused"):
+            summary["flood_wait_seconds"] = result.get("seconds") or 1
+            return
+        if status in ("not_served", "no_point"):
+            maps[status] += 1
+            await self._mark_map_not_served(chat, row, apply)
+            return
+        if status != "saved":
+            maps["errors"] += 1
+            return
+        written = await self.db.insert_media(
+            {
+                "id": row["media_id"],
+                "type": row["type"],
+                "message_id": row["message_id"],
+                "chat_id": chat,
+                "file_name": result["file_name"],
+                "file_path": result["file_path"],
+                "file_size": result["file_size"],
+                "mime_type": result["mime_type"],
+                "width": result["width"],
+                "height": result["height"],
+                "downloaded": True,
+                "download_date": utcnow_naive(),
+            }
+        )
+        if written is None:
+            maps["errors"] += 1
+            return
+        maps["saved"] += 1
+        row["file_name"] = result["file_name"]
+        row["map_saved"] = True
+
+    async def _mark_map_not_served(self, chat: int, row: dict, apply: bool) -> None:
+        """Mark a location row Telegram serves no picture for, so later runs do not ask again.
+
+        Only ``skip_reason`` is written on an existing row; a venue or live
+        location with no row yet gets a metadata-only row carrying the mark.
+        A picture stored later replaces the mark (insert_media).
+        """
+        if not apply:
+            return
+        from sqlalchemy import update
+
+        from .db.models import Media as MediaModel
+
+        if row.get("has_row"):
+            async with self.db.db_manager.async_session_factory() as session:
+                await session.execute(
+                    update(MediaModel)
+                    .where(MediaModel.id == row["media_id"])
+                    .values(skip_reason=MAP_NOT_SERVED_REASON)
+                )
+                await session.commit()
+            return
+        await self.db.insert_media(
+            {
+                "id": row["media_id"],
+                "type": row["type"],
+                "message_id": row["message_id"],
+                "chat_id": chat,
+                "downloaded": False,
+                "skip_reason": MAP_NOT_SERVED_REASON,
+            }
+        )
+        row["has_row"] = True
+
+    async def _settle_leftover_path(
+        self, chat: int, row: dict, media_root: str | None, apply: bool, summary: dict
+    ) -> None:
+        """Clear or keep one row's leftover file path, recovering a contact from its vCard first."""
+        action, contact = self._leftover_path_action(row, media_root)
+        if action == "keep":
+            summary["paths_kept"] += 1
+            return
+        if contact is not None:
+            if apply and not await self._store_recovered_contact(chat, row["message_id"], contact):
+                # The content is in neither raw_data nor anywhere else: the path stays.
+                summary["paths_kept"] += 1
+                return
+            summary["vcards_recovered"] += 1
+        if row.get("map_saved"):
+            # The map picture took the leftover path's place on the row.
+            summary["paths_cleared"] += 1
+        elif not apply or await self._clear_metadata_media_path(row["media_id"], row["file_path"]):
+            summary["paths_cleared"] += 1
+
+    def _leftover_path_action(self, row: dict, media_root: str | None) -> tuple[str, dict | None]:
+        """What to do with a payload row's leftover ``file_path``: ("clear" | "keep", recovered contact).
+
+        Older releases gave a contact row the vCard file Telethon wrote, which
+        may be the last copy of a contact Telegram no longer serves. So the
+        path is cleared when the payload is kept, when the file is missing,
+        empty or a dangling link, or when the vCard has just been read into a
+        payload. A non-empty file that does not parse keeps its path. With no
+        visible media root every path is kept, and a file counts as missing
+        only inside it. Nothing on disk is changed, and nothing read is logged.
+        """
+        if media_root is None:
+            return "keep", None
+        if row["has_payload"]:
+            return "clear", None
+        path = resolve_stored_media_path(row["file_path"], self.config.media_path)
+        if path is None:
+            return "keep", None
+        if _missing_under_root(path, media_root):
+            return "clear", None
+        if not os.path.isfile(path):
+            return "keep", None
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            return "keep", None
+        if size == 0:
+            return "clear", None
+        if row["type"] != "contact" or size > VCARD_MAX_BYTES:
+            return "keep", None
+        try:
+            with open(path, "rb") as handle:
+                data = handle.read(VCARD_MAX_BYTES + 1)
+        except OSError:
+            return "keep", None
+        contact = contact_payload_from_vcard(data)
+        if contact is None:
+            return "keep", None
+        return "clear", contact
+
+    async def _store_recovered_contact(self, chat: int, message_id: int, contact: dict) -> bool:
+        """Add a contact read from its vCard file; True when the row now holds a ``contact`` key."""
+        if await self._add_missing_raw_data_keys(chat, message_id, {"contact": contact}):
+            return True
+        return await self._raw_data_has_key(chat, message_id, "contact")
+
+    async def _payload_backfill_rows(self, chat_id: int | None) -> dict[int, list[dict]]:
+        """The work list of ``backfill-payloads``, grouped by chat, ordered by message id.
+
+        A media row of a ``PAYLOAD_BACKFILL_TYPES`` kind is listed when its
+        message's ``raw_data`` lacks the key of the same name, when it still
+        carries a ``file_path`` that is not a map picture (a leftover), or when
+        it is a location kind whose payload has a point, with no picture yet
+        and no ``MAP_NOT_SERVED_REASON`` mark (``needs_map``). A venue or live
+        location with no media row at all (none was written for them before)
+        is listed for its picture the same way. A row whose ``raw_data`` does
+        not parse is left out: nothing may be added to a payload the archive
+        cannot read without destroying it. Decided in Python, so SQLite and
+        PostgreSQL list the same rows.
+        """
+        from sqlalchemy import and_, or_, select
+
+        from .db.models import Media as MediaModel
+        from .db.models import Message as MessageModel
+
+        join_on = and_(MessageModel.chat_id == MediaModel.chat_id, MessageModel.id == MediaModel.message_id)
+        with_rows = (
+            select(
+                MediaModel.chat_id,
+                MediaModel.message_id,
+                MediaModel.id,
+                MediaModel.type,
+                MediaModel.file_path,
+                MediaModel.file_name,
+                MediaModel.skip_reason,
+                MessageModel.raw_data,
+            )
+            .join(MessageModel, join_on)
+            .where(MediaModel.type.in_(PAYLOAD_BACKFILL_TYPES))
+            .order_by(MediaModel.chat_id, MediaModel.message_id, MediaModel.id)
+        )
+        without_rows = (
+            select(MessageModel.chat_id, MessageModel.id, MessageModel.raw_data)
+            .outerjoin(MediaModel, join_on)
+            .where(MediaModel.id.is_(None))
+            .where(or_(*(MessageModel.raw_data.like(f'%"{kind}":%') for kind in MAP_PREVIEW_TYPES)))
+            .order_by(MessageModel.chat_id, MessageModel.id)
+        )
+        if chat_id is not None:
+            with_rows = with_rows.where(MediaModel.chat_id == chat_id)
+            without_rows = without_rows.where(MessageModel.chat_id == chat_id)
+
+        grouped: dict[int, list[dict]] = {}
+        async with self.db.db_manager.async_session_factory() as session:
+            for chat, message_id, media_id, media_type, file_path, file_name, skip_reason, raw_data in (
+                await session.execute(with_rows)
+            ):
+                raw = _raw_data_dict(raw_data)
+                if raw is None:
+                    continue
+                has_payload = media_type in raw
+                has_map = is_map_preview_name(file_name) or is_map_preview_name(file_path)
+                leftover = (file_path or None) if not has_map else None
+                needs_map = (
+                    media_type in MAP_PREVIEW_TYPES
+                    and has_payload
+                    and not has_map
+                    and skip_reason != MAP_NOT_SERVED_REASON
+                    and payload_has_point(raw[media_type])
+                )
+                if has_payload and not leftover and not needs_map:
+                    continue
+                grouped.setdefault(chat, []).append(
+                    {
+                        "message_id": message_id,
+                        "media_id": media_id,
+                        "type": media_type,
+                        "file_path": leftover,
+                        "file_name": file_name if has_map else None,
+                        "has_payload": has_payload,
+                        "needs_map": needs_map,
+                        "has_row": True,
+                    }
+                )
+            for chat, message_id, raw_data in await session.execute(without_rows):
+                raw = _raw_data_dict(raw_data)
+                if raw is None:
+                    continue
+                kind = next((k for k in ("geo_live", "venue", "geo") if isinstance(raw.get(k), dict)), None)
+                if kind is None or not payload_has_point(raw[kind]):
+                    continue
+                grouped.setdefault(chat, []).append(
+                    {
+                        "message_id": message_id,
+                        "media_id": f"{chat}_{message_id}_{kind}",
+                        "type": kind,
+                        "file_path": None,
+                        "file_name": None,
+                        "has_payload": True,
+                        "needs_map": True,
+                        "has_row": False,
+                    }
+                )
+        for rows in grouped.values():
+            rows.sort(key=lambda row: row["message_id"])
+        return grouped
+
+    async def _add_missing_raw_data_keys(self, chat: int, message_id: int, payload: dict) -> bool:
+        """Add each key of ``payload`` the message's ``raw_data`` lacks; True if anything was added.
+
+        The row is locked first, so a writer that stores the same key meanwhile
+        wins and this adds nothing. A key the row already holds is never
+        replaced, and nothing else on the row (text, dates, reactions, other
+        keys) is touched: this is not the upsert. A row whose ``raw_data`` does
+        not parse is left as it is.
+        """
+        if not payload:
+            return False
+        from sqlalchemy import and_, select
+
+        from .db.models import Message as MessageModel
+
+        async with self.db.db_manager.async_session_factory() as session:
+            message = (
+                await session.execute(
+                    select(MessageModel)
+                    .where(and_(MessageModel.chat_id == chat, MessageModel.id == message_id))
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            raw = _raw_data_dict(message.raw_data) if message is not None else None
+            if raw is None:
+                await session.rollback()
+                return False
+            merged = dict(raw)
+            for key, value in payload.items():
+                merged.setdefault(key, value)
+            if merged == raw:
+                await session.rollback()
+                return False
+            message.raw_data = json.dumps(merged)
+            await session.commit()
+            return True
+
+    async def _raw_data_has_key(self, chat: int, message_id: int, key: str) -> bool:
+        """True when the message exists and its ``raw_data`` parses and holds ``key``."""
+        from sqlalchemy import and_, select
+
+        from .db.models import Message as MessageModel
+
+        async with self.db.db_manager.async_session_factory() as session:
+            raw_data = (
+                await session.execute(
+                    select(MessageModel.raw_data).where(and_(MessageModel.chat_id == chat, MessageModel.id == message_id))
+                )
+            ).scalar_one_or_none()
+        raw = _raw_data_dict(raw_data)
+        return raw is not None and key in raw
+
+    async def _clear_metadata_media_path(self, media_id: str, file_path: str) -> bool:
+        """Clear the leftover file fields of a payload row; True if a row changed.
+
+        Sets ``file_path``, ``file_name`` and ``download_date`` to NULL and
+        ``downloaded`` to 0, so the row reads as what it is: a location or a
+        contact with no file. Only a metadata-only row that still holds exactly
+        ``file_path`` matches, so a map picture stored meanwhile is never
+        cleared and a second call changes nothing. Nothing on disk is touched.
+        """
+        from sqlalchemy import and_, update
+
+        from .db.models import Media as MediaModel
+
+        async with self.db.db_manager.async_session_factory() as session:
+            result = await session.execute(
+                update(MediaModel)
+                .where(
+                    and_(
+                        MediaModel.id == media_id,
+                        MediaModel.type.in_(METADATA_ONLY_MEDIA_TYPES),
+                        MediaModel.file_path == file_path,
+                    )
+                )
+                .values(file_path=None, file_name=None, download_date=None, downloaded=0)
+            )
+            await session.commit()
+            return (result.rowcount or 0) > 0
+
     async def _sync_pinned_messages(self, chat_id: int, entity) -> None:
         """
         Sync pinned messages for a chat.
@@ -2942,6 +3484,75 @@ async def run_fill_gaps(
     try:
         await backup.connect()
         return await backup._fill_gaps(chat_id=chat_id, force=force)
+    finally:
+        await backup.disconnect()
+        await backup.db.close()
+
+
+def _raw_data_dict(raw_data: object) -> dict | None:
+    """A message's ``raw_data`` as a dict: {} when empty, None when it does not parse as an object."""
+    if raw_data is None or raw_data == "":
+        return {}
+    if isinstance(raw_data, dict):
+        return raw_data
+    try:
+        parsed = json.loads(raw_data)
+    except (TypeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _missing_under_root(path: str, media_root: str) -> bool:
+    """True when ``path`` is missing (or a dangling link) inside a visible media root.
+
+    Only a definite "no such file" counts: a permission error or a path
+    component that is not a directory says nothing about the file. The parent
+    directory must exist and lie under the media root, so a path from another
+    mount, or under a directory that is gone, is never read as missing.
+    """
+    try:
+        # stat() follows links: FileNotFoundError for a missing file and for a dangling link.
+        os.stat(path)
+        return False
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False
+    parent = os.path.dirname(path)
+    try:
+        if not os.path.isdir(parent):
+            return False
+        real_parent = os.path.realpath(parent)
+        return os.path.commonpath([real_parent, media_root]) == media_root
+    except OSError, ValueError:
+        return False
+
+
+def _empty_payload_backfill_summary() -> dict:
+    return {
+        "kinds": {kind: {"filled": 0, "already_present": 0, "not_served": 0} for kind in PAYLOAD_BACKFILL_TYPES},
+        "maps": {"saved": 0, "not_served": 0, "no_point": 0, "deferred": 0, "errors": 0},
+        "chats_scanned": 0,
+        "chats_unavailable": 0,
+        "paths_cleared": 0,
+        "paths_kept": 0,
+        "vcards_recovered": 0,
+        "errors": 0,
+        "flood_wait_seconds": 0,
+    }
+
+
+async def run_backfill_payloads(
+    config: Config,
+    chat_id: int | None = None,
+    apply: bool = False,
+    client: TelegramClient | None = None,
+) -> dict:
+    """Run the explicit location and contact backfill (``backfill-payloads``): connect, backfill, tear down."""
+    backup = await TelegramBackup.create(config, client=client)
+    try:
+        await backup.connect()
+        return await backup.backfill_payloads(chat_id=chat_id, apply=apply)
     finally:
         await backup.disconnect()
         await backup.db.close()

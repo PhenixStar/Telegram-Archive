@@ -44,6 +44,8 @@ GETTING STARTED:
   5. Maintenance (explicit, never run automatically):
      telegram-archive backfill-details           # Dry run: edit flags older releases lacked
      telegram-archive backfill-details --apply   # Fill them
+     telegram-archive backfill-payloads          # Dry run: old locations/contacts, map pictures
+     telegram-archive backfill-payloads --apply  # Fill them
 
 LOCAL DEVELOPMENT:
 
@@ -235,6 +237,27 @@ For more information, visit: https://github.com/GeiserX/Telegram-Archive
     )
     details_parser.add_argument("-c", "--chat-id", type=int, help="Only this chat (default: every chat)")
     details_parser.add_argument("--apply", action="store_true", help="Write the changes (default: dry run)")
+
+    # Backfill payloads command (explicit only: never run by a backup or the scheduler)
+    payloads_parser = subparsers.add_parser(
+        "backfill-payloads",
+        help="Fill old locations, venues, live locations and contacts from Telegram, with map pictures",
+        description=(
+            "Messages archived before locations and contacts were kept have a "
+            "media row and no payload, so the viewer cannot draw their card. "
+            "This asks Telegram for those messages again, in batches of 100, and "
+            "adds only the missing payload: text, dates, reactions and every "
+            "other stored field stay as they are. On the same reads it fetches "
+            "the map picture Telegram draws for a location (from Telegram "
+            "itself, at most 500 per run), and clears the leftover vCard path of "
+            "a contact once its content is kept; files on disk are not touched. "
+            "Messages Telegram no longer serves are counted and skipped. Run it "
+            "again to resume; a second run adds nothing new. It is a dry run "
+            "unless given --apply."
+        ),
+    )
+    payloads_parser.add_argument("-c", "--chat-id", type=int, help="Only this chat (default: every chat)")
+    payloads_parser.add_argument("--apply", action="store_true", help="Write the changes (default: dry run)")
 
     return parser
 
@@ -456,6 +479,44 @@ async def run_backfill_details_cmd(args) -> int:
     return 1 if summary["errors"] else 0
 
 
+async def run_backfill_payloads_cmd(args) -> int:
+    """Re-read old location, venue, live location and contact messages and add their payload and map picture."""
+    from .config import Config, setup_logging
+    from .telegram_backup import run_backfill_payloads
+
+    try:
+        config = Config()
+        setup_logging(config)
+        summary = await run_backfill_payloads(config, chat_id=args.chat_id, apply=args.apply)
+    except Exception as e:
+        # The type only: Telethon error text can carry a peer or a phone.
+        print(f"Payload backfill failed: {type(e).__name__}", file=sys.stderr)
+        return 1
+    prefix = "" if args.apply else "[DRY RUN] "
+    print(f"\n{prefix}Payload backfill complete:")
+    print(f"  {'Kind':<10}{'Filled':>8}{'Already there':>15}{'Not served':>12}")
+    for kind, counts in sorted(summary["kinds"].items()):
+        print(f"  {kind:<10}{counts['filled']:>8}{counts['already_present']:>15}{counts['not_served']:>12}")
+    maps = summary["maps"]
+    print(f"  Chats scanned:                   {summary['chats_scanned']}")
+    print(f"  Chats Telegram no longer serves: {summary['chats_unavailable']}")
+    print(f"  Leftover paths cleared:          {summary['paths_cleared']}")
+    print(f"  Leftover paths kept:             {summary['paths_kept']}")
+    print(f"  Contacts read from vCard files:  {summary['vcards_recovered']}")
+    print(f"  Map pictures saved:              {maps['saved']}")
+    print(f"  Map pictures not served:         {maps['not_served']}")
+    print(f"  Map pictures with no point:      {maps['no_point']}")
+    print(f"  Map pictures deferred:           {maps['deferred']}")
+    print(f"  Map picture errors:              {maps['errors']}")
+    print(f"  Errors:                          {summary['errors']}")
+    if not args.apply:
+        print("Nothing was written. Run again with --apply to write these changes.")
+    if summary["flood_wait_seconds"]:
+        print(f"  Stopped by a FloodWait of {summary['flood_wait_seconds']}s; run again later")
+        return 1
+    return 1 if summary["errors"] or maps["errors"] else 0
+
+
 def run_auth(args) -> int:
     """Run authentication setup."""
     from .setup_auth import main as auth_main
@@ -525,6 +586,8 @@ def main() -> int:
         return asyncio.run(run_fill_gaps_cmd(args))
     elif args.command == "backfill-details":
         return asyncio.run(run_backfill_details_cmd(args))
+    elif args.command == "backfill-payloads":
+        return asyncio.run(run_backfill_payloads_cmd(args))
     else:
         parser.print_help()
         return 0

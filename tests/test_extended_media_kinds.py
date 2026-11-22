@@ -193,6 +193,8 @@ class TestLocationAndContactPayload:
             "first_name": "Ana",
             "last_name": "Cruz",
             "phone_number": "+639171234567",
+            # Kept as Telegram sent it, empty included: the vCard is the full card.
+            "vcard": "",
             "user_id": 42,
         }
 
