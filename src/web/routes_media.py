@@ -1,6 +1,7 @@
 """Media serving, thumbnail, LQIP, root page, and permalink routes."""
 
 import mimetypes
+import re
 import time
 from pathlib import Path
 from urllib.parse import quote
@@ -8,6 +9,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
+from ..db.adapter_media import CUSTOM_EMOJI_DIR, CUSTOM_EMOJI_FILE_RE, custom_emoji_document_id
 from . import dependencies as deps
 from .dependencies import (
     AUTH_COOKIE_NAME,
@@ -133,6 +135,139 @@ async def serve_lqip(folder: str, filename: str, user: UserContext = Depends(req
     return JSONResponse(
         {"blur": blur},
         headers={"Cache-Control": "public, max-age=86400"},
+    )
+
+
+# ========== Custom (premium) emoji ==========
+#
+# A file is named after its document id and never rewritten (src/custom_emoji.py),
+# so a browser may keep it for a year. A document id is above 2**53, where a
+# JSON number loses digits in a browser, so every id crosses as a decimal string.
+CUSTOM_EMOJI_CACHE_CONTROL = "private, max-age=31536000, immutable"
+CUSTOM_EMOJI_MAX_IDS = 100
+CUSTOM_EMOJI_MAX_MESSAGES = 200
+_DECIMAL_ID = re.compile(r"^\d{1,19}$")
+_CUSTOM_EMOJI_KINDS = {"webp": "image", "webm": "webm", "tgs": "tgs"}
+_CUSTOM_EMOJI_MEDIA_TYPES = {"webp": "image/webp", "webm": "video/webm", "tgs": "application/x-tgsticker"}
+
+
+def _require_some_chat(user: UserContext) -> None:
+    """403 unless the login may read at least one chat.
+
+    A custom emoji is the same public sticker-set file for every chat, so it is
+    not tied to one: any login that reads a chat may see it. No-download logins
+    pass, as for avatars (UI chrome, not a file someone sent).
+    """
+    if get_user_chat_ids(user) == set():
+        raise HTTPException(status_code=403, detail="No chat granted")
+
+
+def _parse_ids(value: str, maximum: int, *, document: bool) -> list[int] | None:
+    """1 to ``maximum`` comma-separated decimal ids, or None when any part is not one."""
+    parts = value.split(",")
+    if not 1 <= len(parts) <= maximum or any(_DECIMAL_ID.match(part) is None for part in parts):
+        return None
+    numbers = [int(part) for part in parts]
+    if document and any(custom_emoji_document_id(number) is None for number in numbers):
+        return None
+    return numbers
+
+
+def _custom_emoji_file(row: dict | None, document_id: int) -> str | None:
+    """The stored file name of a downloaded row, when it is ``<this id>.<webp|tgs|webm>``."""
+    if not row or not row.get("downloaded"):
+        return None
+    name = row.get("file_name")
+    if not isinstance(name, str) or CUSTOM_EMOJI_FILE_RE.match(name) is None:
+        return None
+    return name if name.split(".", 1)[0] == str(document_id) else None
+
+
+def _custom_emoji_info(rows: dict[int, dict]) -> dict[str, dict]:
+    """``{"<id>": {kind, alt, text_color, ready}}`` of known rows; ``kind`` is null without a file."""
+    answer: dict[str, dict] = {}
+    for document_id, row in rows.items():
+        name = _custom_emoji_file(row, document_id)
+        kind = _CUSTOM_EMOJI_KINDS[name.rsplit(".", 1)[1]] if name else None
+        answer[str(document_id)] = {
+            "kind": kind,
+            "alt": row.get("alt"),
+            "text_color": bool(row.get("text_color")),
+            "ready": kind is not None,
+        }
+    return answer
+
+
+@router.get("/api/custom-emoji")
+async def get_custom_emoji_info(ids: str = Query(...), user: UserContext = Depends(require_auth)):
+    """What the viewer needs to draw custom emoji: ``{"<id>": {kind, alt, text_color, ready}}``.
+
+    ``ids`` is 1 to 100 decimal document ids, comma separated. An id the
+    archive does not know is left out.
+    """
+    _require_some_chat(user)
+    numbers = _parse_ids(ids, CUSTOM_EMOJI_MAX_IDS, document=True)
+    if numbers is None:
+        raise HTTPException(status_code=400, detail=f"ids must be 1 to {CUSTOM_EMOJI_MAX_IDS} document ids")
+    return _custom_emoji_info(await deps.db.get_custom_emoji(numbers))
+
+
+@router.get("/api/chats/{chat_id}/custom-emoji")
+async def get_message_custom_emoji(
+    chat_id: int, message_ids: str = Query(...), user: UserContext = Depends(require_auth)
+):
+    """The custom emoji in some messages' text, with exact ids.
+
+    ``{"messages": {"<message id>": {"<entity offset>": "<document id>"}},
+    "emoji": {"<document id>": {kind, alt, text_color, ready}}}``. The
+    messages API sends ``document_id`` as a JSON number, which a browser
+    rounds; the viewer reads the exact id here by message and offset.
+    """
+    user_chat_ids = get_user_chat_ids(user)
+    if user_chat_ids is not None and chat_id not in user_chat_ids:
+        raise HTTPException(status_code=403, detail="Access denied")
+    numbers = _parse_ids(message_ids, CUSTOM_EMOJI_MAX_MESSAGES, document=False)
+    if numbers is None:
+        raise HTTPException(
+            status_code=400, detail=f"message_ids must be 1 to {CUSTOM_EMOJI_MAX_MESSAGES} message ids"
+        )
+    found = await deps.db.get_message_custom_emoji(chat_id, numbers)
+    document_ids = {document_id for offsets in found.values() for document_id in offsets.values()}
+    rows = await deps.db.get_custom_emoji(document_ids) if document_ids else {}
+    return {
+        "messages": {
+            str(message_id): {str(offset): str(document_id) for offset, document_id in offsets.items()}
+            for message_id, offsets in found.items()
+        },
+        "emoji": _custom_emoji_info(rows),
+    }
+
+
+@router.get("/media/emoji/{document_id}")
+async def serve_custom_emoji(document_id: str, user: UserContext = Depends(require_auth)):
+    """Serve the file of one downloaded custom emoji from ``<media>/_emoji``."""
+    if not deps._media_root:
+        raise HTTPException(status_code=404, detail="Media directory not configured")
+    _require_some_chat(user)
+    number = int(document_id) if _DECIMAL_ID.match(document_id) else None
+    if number is None or custom_emoji_document_id(number) is None:
+        raise HTTPException(status_code=404, detail="File not found")
+    name = _custom_emoji_file((await deps.db.get_custom_emoji([number])).get(number), number)
+    if name is None:
+        raise HTTPException(status_code=404, detail="File not found")
+    # The name is digits and an extension (checked above); the resolved path
+    # must still stay inside the emoji folder, which also bounds a symlink.
+    folder = (deps._media_root / CUSTOM_EMOJI_DIR).resolve()
+    try:
+        resolved = (folder / name).resolve(strict=True)
+    except (OSError, ValueError):
+        raise HTTPException(status_code=404, detail="File not found")
+    if not resolved.is_relative_to(folder) or not resolved.is_file():
+        raise HTTPException(status_code=404, detail="File not found")
+    return FileResponse(
+        resolved,
+        media_type=_CUSTOM_EMOJI_MEDIA_TYPES[name.rsplit(".", 1)[1]],
+        headers={"Cache-Control": CUSTOM_EMOJI_CACHE_CONTROL},
     )
 
 

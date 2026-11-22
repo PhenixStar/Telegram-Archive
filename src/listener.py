@@ -41,8 +41,14 @@ from telethon.utils import get_peer_id
 from .avatar_utils import get_avatar_paths
 from .backup_media import media_download_allowed
 from .config import Config, sync_deletions_edits_window
+from .custom_emoji import (
+    CUSTOM_EMOJI_BATCH,
+    fetch_custom_emoji,
+    note_entities_custom_emoji,
+    note_message_custom_emoji,
+)
 from .db import DatabaseAdapter, create_adapter
-from .media_integrity import check_complete_download, declared_document_size
+from .media_integrity import check_complete_download, declared_document_size, visible_media_root
 from .message_utils import (
     compute_file_hash,
     download_and_shard_media,
@@ -71,6 +77,11 @@ logger = logging.getLogger(__name__)
 # listener state) in the metadata table. ``telegram-archive status`` counts a
 # listener as running only while that stamp is fresh (src/status.py).
 LISTENER_HEARTBEAT_SECONDS = 30
+
+# How often a running listener fetches the pictures of custom emoji it noted
+# (a reaction or text with one the archive had not seen). One indexed read
+# when nothing is new; otherwise one request for up to 100.
+LISTENER_CUSTOM_EMOJI_SECONDS = 5 * 60
 
 # The UpdateMessagePoll lookup cache (TelegramListener._poll_messages): how many
 # polls it holds, and how long a poll not found in the archive is not looked up
@@ -340,6 +351,8 @@ class TelegramListener:
 
         # Stamps listener_heartbeat while run() runs (see _heartbeat_loop).
         self._heartbeat_task: asyncio.Task | None = None
+        # Fetches the pictures of new custom emoji while run() runs (_custom_emoji_loop).
+        self._custom_emoji_task: asyncio.Task | None = None
         # When any handler last ran (UTC). Kept in memory and written with the
         # heartbeat, so a busy chat costs no extra database write.
         self._last_update_at: datetime | None = None
@@ -904,6 +917,45 @@ class TelegramListener:
             await self._write_listener_state(heartbeat=True)
             await asyncio.sleep(LISTENER_HEARTBEAT_SECONDS)
 
+    async def _fetch_new_custom_emoji(self) -> dict | None:
+        """Fetch the pictures of custom emoji noted since the last run and never tried.
+
+        Without this a custom emoji first seen live stays its fallback
+        character until the next backup run. Skipped while a backup run is in
+        progress (that run fetches them) and when the media folder is not
+        visibly there. Only ids never tried: retries stay with the backup
+        runs. Counts only in the log, never raises.
+        """
+        try:
+            media_root = visible_media_root(self.config.media_path)
+            if media_root is None or self.client is None:
+                return None
+            if await self.db.get_metadata("backup_in_progress") == "1":
+                return None
+            counts = await fetch_custom_emoji(
+                self.client,
+                self.db,
+                media_root,
+                call=call_with_flood_retry,
+                limit=CUSTOM_EMOJI_BATCH,
+                fresh_only=True,
+            )
+        except Exception as e:
+            logger.debug(f"Custom emoji fetch skipped: {type(e).__name__}")
+            return None
+        if counts["saved"] or counts["failed"] or counts["flood_wait_seconds"]:
+            logger.info(
+                f"Custom emoji: {counts['saved']} saved, {counts['unavailable']} unavailable, "
+                f"{counts['failed']} failed, {counts['deferred']} deferred"
+            )
+        return counts
+
+    async def _custom_emoji_loop(self) -> None:
+        """Run ``_fetch_new_custom_emoji`` every LISTENER_CUSTOM_EMOJI_SECONDS while the listener runs."""
+        while True:
+            await asyncio.sleep(LISTENER_CUSTOM_EMOJI_SECONDS)
+            await self._fetch_new_custom_emoji()
+
     async def _write_listener_state(self, *, heartbeat: bool) -> None:
         """Write the heartbeat and whatever listener state changed since the last write.
 
@@ -1134,6 +1186,7 @@ class TelegramListener:
                         source="listener",
                         media_changed=replaced_media_type is not None,
                     )
+                    await note_entities_custom_emoji(self.db, formatting.get("entities"))
                     # The new file, beside the kept one, under the same rules as a
                     # new message's media (SKIP_MEDIA, size, type filters).
                     if replaced_media_type is not None:
@@ -1442,6 +1495,7 @@ class TelegramListener:
                 async with self._message_media_lock(chat_id, message.id):
                     # Insert the message FIRST (required for FK constraint on media table)
                     await self.db.insert_message(message_data)
+                    await note_message_custom_emoji(self.db, [message_data])
                     stored = True
                     if backfill:
                         self.stats["edits_stored_as_new"] += 1
@@ -1752,6 +1806,7 @@ class TelegramListener:
         except Exception as e:
             logger.warning(f"Could not write listener status to DB: {e}")
         self._heartbeat_task = asyncio.create_task(self._heartbeat_loop(), name="listener_heartbeat")
+        self._custom_emoji_task = asyncio.create_task(self._custom_emoji_loop(), name="listener_custom_emoji")
 
         logger.info("=" * 70)
         logger.info("🎧 Real-time listener started with RATE LIMITING")
@@ -1773,6 +1828,13 @@ class TelegramListener:
                 except asyncio.CancelledError:
                     pass
                 self._heartbeat_task = None
+            if self._custom_emoji_task:
+                self._custom_emoji_task.cancel()
+                try:
+                    await self._custom_emoji_task
+                except asyncio.CancelledError:
+                    pass
+                self._custom_emoji_task = None
             # Keep the counts and the last update of the final seconds. One
             # overall bound, so a database outage at shutdown cannot hold up
             # clearing listener_active_since.
