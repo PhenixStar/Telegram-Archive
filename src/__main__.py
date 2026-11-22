@@ -35,6 +35,7 @@ GETTING STARTED:
      telegram-archive status       # Is the archive healthy? (exit code 1 if not)
      telegram-archive check-media  # Any media file missing? (--repair fixes them)
      telegram-archive export -o file.json  # Export to JSON
+     telegram-archive export-chat --chat @name --format html --media photo,video  # One chat, as the viewer exports it
 
   4. Import Telegram Desktop exports:
      telegram-archive import -p /path/to/export              # JSON (full account export)
@@ -118,6 +119,61 @@ For more information, visit: https://github.com/GeiserX/Telegram-Archive
         metavar="TIMESTAMP",
         help="Only messages whose archive record changed at or after this ISO 8601 time (UTC without an offset)",
     )
+
+    # Export one chat as the viewer's Export does (JSON or the offline HTML ZIP)
+    export_chat_parser = subparsers.add_parser(
+        "export-chat",
+        help="Export one chat as JSON or as HTML pages in a ZIP, the same file the viewer's export downloads",
+        description=(
+            "Export one chat to a file without the web viewer: JSON (the same bytes as the viewer's JSON "
+            "export) or HTML pages in a ZIP that open offline (the same pages and files as the viewer's "
+            "HTML export). Media files are read from the archive's media folder (BACKUP_PATH/media). "
+            "The file is written to the current directory under the name the viewer's download has, "
+            "and an existing file is never replaced unless --force is given. Exit code 2 for a refused "
+            "argument, 1 when the chat is not found or the export fails."
+        ),
+    )
+    export_chat_parser.add_argument(
+        "--chat",
+        required=True,
+        metavar="CHAT",
+        help="The chat: its id (marked format, e.g. -1001234567890) or @username. "
+        "Write --chat=-100... for an id that starts with '-'",
+    )
+    export_chat_parser.add_argument(
+        "--format", dest="export_format", choices=("json", "html"), default="json", help="json (default) or html"
+    )
+    export_chat_parser.add_argument(
+        "--media",
+        metavar="KINDS",
+        help="HTML only: the media kinds to copy, comma separated (photo,video,voice,video_note,gif,sticker,file); "
+        "none when absent",
+    )
+    export_chat_parser.add_argument(
+        "--max-file-mb", metavar="N", help="HTML only: leave out any file over N MB (1 to 3900, default 50)"
+    )
+    export_chat_parser.add_argument(
+        "--no-players",
+        action="store_true",
+        help="HTML only: show audio and video as file cards instead of players in the page",
+    )
+    export_chat_parser.add_argument("--from", dest="from_date", metavar="DATE", help="First day (ISO 8601), included")
+    export_chat_parser.add_argument(
+        "--to", dest="to_date", metavar="DATE", help="Last day (ISO 8601), included; a bare date includes that whole day"
+    )
+    export_chat_parser.add_argument(
+        "--changed-since",
+        metavar="TIMESTAMP",
+        help="Only messages whose archive record changed at or after this ISO 8601 time (UTC without an offset)",
+    )
+    export_chat_parser.add_argument(
+        "-o",
+        "--output",
+        metavar="PATH",
+        help="Where to write the file (default: <chat name>_export.json or .zip in the current directory); "
+        "'-' writes JSON to standard output",
+    )
+    export_chat_parser.add_argument("--force", action="store_true", help="Replace the output file if it exists")
 
     # Stats command
     stats_parser = subparsers.add_parser(
@@ -511,6 +567,10 @@ def main() -> int:
         return run_schedule(args)
     elif args.command == "export":
         return asyncio.run(run_export(args))
+    elif args.command == "export-chat":
+        from .export_backup import run_export_chat
+
+        return asyncio.run(run_export_chat(args))
     elif args.command == "stats":
         return asyncio.run(run_stats(args))
     elif args.command == "status":

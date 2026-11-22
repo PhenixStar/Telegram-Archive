@@ -32,6 +32,8 @@ COPY src/ocr_worker.py ./src/
 COPY src/transcription_worker.py ./src/
 COPY src/embedding_worker.py ./src/
 COPY src/translation_worker.py ./src/
+# The chat export's offline HTML ZIP (routes_chat); stdlib plus message_utils.
+COPY src/export_html.py ./src/
 COPY src/db/ ./src/db/
 COPY src/web/ ./src/web/
 

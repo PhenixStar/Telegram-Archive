@@ -56,6 +56,7 @@
 - **Keyboard shortcuts** — j/k navigation, arrow keys, Space/PageDown scrolling, Esc to close lightbox
 - **Context menus** — Right-click on messages for copy, permalink, delete actions
 - **Message permalinks** — Shareable deep links (`#/chat/{id}/msg/{id}`) to specific messages
+- **HTML (offline) export** — Download a chat as a ZIP of HTML pages that open in any browser without a server, with the photos, voice notes and videos you pick playable inside; `telegram-archive export-chat` writes the same ZIP (or the viewer's JSON) from the command line
 - **JSON / CSV export** — Download chat history with date range filters. Every message says whether it was deleted (`is_deleted`, `deleted_at`) or edited (`edit_date`), lists its media (`media`) and every earlier text and media the archive kept (`versions`); `changed_since` exports only the messages that changed since a time, old ones included
 - **What changed** — One feed of the deletions, edits, replaced media and (opt-in) reactions taken back the archive kept, for every chat or just the open one; paged losslessly with `next_cursor`
 
@@ -497,6 +498,10 @@ telegram-archive --data-dir ./data export -o backup.json -s 2024-01-01 -e 2024-1
 
 # Export only what changed since the last run (edits, deletions, reactions on old messages too)
 telegram-archive --data-dir ./data export -o changes.json --changed-since 2026-06-01T03:59:55Z
+
+# One chat, as the viewer's Export downloads it: JSON, or the offline HTML ZIP with media
+telegram-archive --data-dir ./data export-chat --chat=-1001234567890
+telegram-archive --data-dir ./data export-chat --chat @channel --format html --media photo,voice,video --max-file-mb 100
 ```
 
 #### Option 2: Run directly without installation
@@ -573,6 +578,18 @@ Both exports, the viewer's `GET /api/chats/{chat_id}/export` and `export -o FILE
 - The CSV keeps its first six columns (`id`, `date`, `sender_name`, `text`, `media_type`, `media_file`, one row per current media of a message) and appends `media_id`, `is_deleted`, `deleted_at`, `edit_date` and `earlier_versions` (how many versions were kept). Earlier media is in the JSON only.
 
 `--changed-since TIMESTAMP` (CLI) and `changed_since` (viewer) keep only the messages whose archive record changed at or after that time: first stored, deleted, an earlier text or media kept, a later poll or preview state, or a new reaction state. Each kept message carries its whole history. ISO 8601: `Z` or an offset converts to UTC, a time with neither is UTC, a bare date is its midnight. It narrows the chat and date filters, never widens them, and is recorded under `filters.changed_since`. Changes written into the message row itself (a pin, a late media download) do not select a message, so run a full export now and then. For a schedule, start each run from the previous run's start time minus a few seconds and keep the newest copy of a message by (`chat_id`, `id`).
+
+### HTML (offline) export
+
+`GET /api/chats/{chat_id}/export?format=html` streams a ZIP laid out like a Telegram Desktop HTML export (`messages.html`, `messages2.html`…, `css/style.css`, media in tdesktop's folders, all under `ChatExport_<chat name>/`), so `telegram-archive import` reads it back. The pages carry no script and no remote resource. `index.html` says when and with what options the export was made, whether it is windowed (`date_from`, `date_to`, `changed_since` work as for JSON) and how many media were left out and why.
+
+- `media` — the kinds to copy, comma separated: `photo`, `video`, `voice`, `video_note`, `gif`, `sticker`, `file` (documents and audio). None when absent: a text-only export, every media drawn as a card.
+- `max_file_mb` — leave out any file larger than this (1 to 3900, default 50); it is drawn as a card naming the limit.
+- `players` — `true` (default) plays audio and video inside the page (at most 40 players per page), `false` shows link cards as Telegram Desktop does.
+
+The ZIP is written while it downloads, so memory stays bounded however many GB of media a chat holds; the messages are read first, so the database is never held open for the download. Media files come from the archive's media folder: a `_shared` dedup link is followed to the real file and its bytes are copied (never the link), a link that leads out of the media folder is never followed, and a file the archive never downloaded is said to be one. The same per-user rules as JSON and CSV apply: a restricted viewer exports only its chats, and a login without downloads gets 403. `media`, `max_file_mb` and `players` with `format=json` or `csv` are a 400.
+
+`export-chat` writes the same file without the viewer: `--chat` takes the chat id (`--chat=-100…` for a negative id) or `@username`; `--format json|html`, `--media`, `--max-file-mb`, `--no-players`, `--from`/`--to` (inclusive, a bare `--to` date covers that whole day) and `--changed-since` mirror the viewer's options. The file goes to the current directory under the viewer's download name unless `-o PATH` is given (`-o -` writes JSON to stdout); it is written beside its target and moved into place only when complete, and an existing file is never replaced without `--force`. Exit code 2 for a refused argument, 1 when the chat is not found or the export fails. `export` is unchanged.
 
 `GET /api/changes` lists `deleted`, `edited` and `media_replaced` rows newest first, and `reaction` rows (reactions taken back) with `reactions=true`; `chat_id` narrows it to one chat (403 outside the viewer's chats). Pass `next_cursor` back as `cursor` until it is null to walk every row exactly once, however many share a timestamp; `before`/`next_before` still work but skip rows that share the boundary date.
 
