@@ -412,6 +412,62 @@
             transition: background-color 200ms ease, border-radius 200ms ease;
         }
 
+        /* ===== Deleted messages: folded pill, opened head, red wash ===== */
+        :root { --tg-deleted-fg: #ff887a; --tg-deleted-wash: rgba(122, 46, 46, 0.22); }
+        [data-theme^="light"] { --tg-deleted-fg: #aa261e; --tg-deleted-wash: rgba(255, 80, 72, 0.11); }
+        /* An opened deleted bubble: a red wash over its fill (the inline fill is a
+           colour, so a background-image layer sits on top of it), the tail included. */
+        .message-bubble.is-deleted,
+        .message-bubble.is-deleted::after {
+            background-image: linear-gradient(var(--tg-deleted-wash), var(--tg-deleted-wash));
+        }
+        /* The head of an opened deleted bubble: "Deleted · 10:38 · Hide" at the right. */
+        .deleted-head-row {
+            display: flex;
+            justify-content: flex-end;
+            margin-bottom: 2px;
+        }
+        .deleted-head-group {
+            display: inline-flex;
+            align-items: baseline;
+            gap: 4px;
+            font-size: 12px;
+            line-height: 18px;
+            white-space: nowrap;
+            font-variant-numeric: tabular-nums;
+        }
+        .deleted-head { font-weight: 500; color: var(--tg-deleted-fg); }
+        .deleted-head svg { display: inline-block; width: 12px; height: 12px; margin-right: 4px; vertical-align: -1.5px; }
+        .deleted-head-dot { color: var(--tg-muted); }
+        .deleted-link { font: inherit; font-weight: 600; color: var(--tg-accent); border-radius: 4px; cursor: pointer; }
+        .deleted-link:hover { text-decoration: underline; }
+        .deleted-link:focus-visible, .deleted-pill:focus-visible { outline: 2px solid var(--tg-accent); outline-offset: 2px; }
+        /* A deleted message, folded: one line in the bubble's place, with a ring of
+           the deleted colour so it reads as a deletion from the side of the screen. */
+        .deleted-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            min-width: 0;
+            max-width: 85%;
+            height: 30px;
+            padding: 0 12px 0 10px;
+            border-radius: 15px;
+            font: inherit;
+            font-size: 13px;
+            line-height: 1;
+            font-variant-numeric: tabular-nums;
+            white-space: nowrap;
+            cursor: pointer;
+            color: var(--tg-muted);
+            background-image: linear-gradient(var(--tg-deleted-wash), var(--tg-deleted-wash));
+            box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tg-deleted-fg) 45%, transparent), 0 4px 12px 0 rgba(0, 0, 0, 0.15);
+        }
+        .deleted-pill svg { width: 14px; height: 14px; flex-shrink: 0; color: var(--tg-deleted-fg); }
+        .deleted-pill-what { font-weight: 500; color: var(--tg-deleted-fg); overflow: hidden; text-overflow: ellipsis; }
+        .deleted-pill-show { font-weight: 600; color: var(--tg-accent); }
+        .deleted-pill:hover .deleted-pill-show { text-decoration: underline; }
+
         /* Sidebar active chat left-border accent */
         .sidebar-chat-active {
             border-left: 3px solid var(--tg-accent);
@@ -1634,34 +1690,48 @@
                                         d="M15 19l-7-7 7-7"></path>
                                 </svg>
                             </button>
-                            <div @click="openProfile"
-                                class="w-10 h-10 min-w-[2.5rem] aspect-square rounded-full flex items-center justify-center font-bold text-white overflow-hidden shrink-0 cursor-pointer"
-                                :style="{ background: selectedChat?.avatar_url ? '' : PEER_COLORS[Math.abs(selectedChat?.id || 0) % PEER_COLORS.length] }">
-                                <img v-if="selectedChat?.avatar_url" :src="selectedChat.avatar_url"
-                                    class="w-full h-full object-cover rounded-full" @error="selectedChat.avatar_url = null"
-                                    :alt="getChatName(selectedChat)">
-                                <template v-else-if="isDeletedChat(selectedChat)">
-                                    <svg class="w-6 h-6 opacity-80" fill="none" stroke="currentColor"
-                                        viewBox="0 0 24 24">
-                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                                            d="M12 14c2.21 0 4-1.343 4-3s-1.79-3-4-3-4 1.343-4 3 1.79 3 4 3z" />
-                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                                            d="M5 21a7 7 0 0114 0" />
-                                    </svg>
-                                </template>
-                                <template v-else>
-                                    {{ getInitials(selectedChat) }}
-                                </template>
-                            </div>
-                            <div class="min-w-0 flex-1">
-                                <h2 class="font-bold text-sm sm:text-base md:text-lg truncate cursor-pointer hover:opacity-80 transition-opacity leading-tight" @click="openProfile">{{ getChatName(selectedChat) }}</h2>
-                                <p class="text-[11px] sm:text-xs text-tg-muted truncate leading-tight">
-                                    <template v-if="currentNav.type === 'chat' && currentNav.topicTitle">
-                                        # {{ currentNav.topicTitle }}
-                                    </template>
-                                    <template v-else>{{ selectedChat.type }}</template>
-                                </p>
-                            </div>
+                            <!-- The photo, the name and the status line are one button that opens
+                                 the profile panel for every kind of chat, as a tap on the title does
+                                 in Telegram. It only opens: the dock's profile tool is the toggle.
+                                 The h2 keeps the open chat's name a heading; a <button> holds
+                                 phrasing content only, so the name and status are spans. text-start,
+                                 not text-left, so a right-to-left name lines up on the right. The
+                                 photo is decorative (the name follows it). -->
+                            <h2 class="min-w-0 flex-1 flex">
+                                <button type="button" @click="openProfile"
+                                    :aria-expanded="profileOpen ? 'true' : 'false'"
+                                    :title="profileButtonTitle"
+                                    class="flex items-center gap-2 sm:gap-3 min-w-0 flex-1 -mx-1.5 px-1.5 py-1 text-start rounded-lg hover:opacity-80 transition-opacity focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500">
+                                    <span aria-hidden="true"
+                                        class="w-10 h-10 min-w-[2.5rem] aspect-square rounded-full flex items-center justify-center font-bold text-white overflow-hidden shrink-0"
+                                        :style="{ background: selectedChat?.avatar_url ? '' : PEER_COLORS[Math.abs(selectedChat?.id || 0) % PEER_COLORS.length] }">
+                                        <img v-if="selectedChat?.avatar_url" :src="selectedChat.avatar_url"
+                                            class="w-full h-full object-cover rounded-full" @error="selectedChat.avatar_url = null"
+                                            alt="">
+                                        <template v-else-if="isDeletedChat(selectedChat)">
+                                            <svg class="w-6 h-6 opacity-80" fill="none" stroke="currentColor"
+                                                viewBox="0 0 24 24">
+                                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                                    d="M12 14c2.21 0 4-1.343 4-3s-1.79-3-4-3-4 1.343-4 3 1.79 3 4 3z" />
+                                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                                    d="M5 21a7 7 0 0114 0" />
+                                            </svg>
+                                        </template>
+                                        <template v-else>
+                                            {{ getInitials(selectedChat) }}
+                                        </template>
+                                    </span>
+                                    <span class="min-w-0 flex-1 block">
+                                        <span class="chat-header-title block font-bold text-sm sm:text-base md:text-lg truncate leading-tight" dir="auto">{{ getChatName(selectedChat) }}</span>
+                                        <span class="chat-header-status block text-[11px] sm:text-xs text-tg-muted truncate leading-tight">
+                                            <template v-if="currentNav.type === 'chat' && currentNav.topicTitle">
+                                                # {{ currentNav.topicTitle }}
+                                            </template>
+                                            <template v-else>{{ selectedChat.type }}</template>
+                                        </span>
+                                    </span>
+                                </button>
+                            </h2>
                             <!-- Per-Chat Stats: relocated to profile panel (Phase 4) -->
                         </div>
 
@@ -1779,6 +1849,22 @@
                                 </svg>
                             </button>
                         </div>
+                    </div>
+
+                    <!-- "Deleted only" mode of the chat's search: the chat's kept deletions,
+                         newest first; the search box above narrows them. The chip removes the mode. -->
+                    <div v-if="deletedOnly" class="flex items-center gap-2.5 min-h-[44px] px-4 border-b"
+                        style="background: var(--tg-sidebar); border-color: var(--tg-border);">
+                        <button type="button" @click="closeDeletedOnly" aria-pressed="true" title="Back to the chat"
+                            class="inline-flex items-center gap-1.5 shrink-0 h-[30px] pl-2.5 pr-2 rounded-full text-[13px] font-medium text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-300"
+                            style="background: var(--tg-accent);">
+                            <i class="fas fa-trash-alt text-[11px]" aria-hidden="true"></i>
+                            Deleted only
+                            <i class="fas fa-times text-[11px] opacity-85" aria-hidden="true"></i>
+                        </button>
+                        <span class="min-w-0 truncate text-[13px] text-tg-muted" role="status">
+                            {{ loading && messages.length === 0 ? 'Loading…' : (messages.length === 0 ? (messageSearchQuery.trim() ? 'No deleted messages match this search' : 'No deleted messages in this chat') : (messageSearchQuery.trim() ? 'Deleted messages matching this search' : (chatDeletedCount != null ? `${chatDeletedCount.toLocaleString()} deleted ${chatDeletedCount === 1 ? 'message' : 'messages'}` : 'Deleted messages'))) }}
+                        </span>
                     </div>
 
                     <!-- Pinned Message Banner (only shown in normal view, not in pinned-only view) -->
@@ -1915,6 +2001,11 @@
                         <div class="px-4 py-2 space-y-1">
                             <button @click="openMediaPanel()" class="w-full flex items-center gap-3 px-3 py-2 rounded-lg hover:bg-white/5 text-sm text-gray-300">
                                 <i class="fas fa-photo-video w-5 text-center text-tg-muted"></i> Shared Media
+                            </button>
+                            <button v-if="chatDeletedCount > 0" @click="openDeletedOnlyFromProfile" title="Show the deleted messages"
+                                class="w-full flex items-center gap-3 px-3 py-2 rounded-lg hover:bg-white/5 text-sm text-gray-300">
+                                <i class="fas fa-trash-alt w-5 text-center text-tg-muted"></i> Deleted messages
+                                <span class="ml-auto text-sm text-tg-muted">{{ chatDeletedCount.toLocaleString() }}</span>
                             </button>
                             <button v-if="selectedChat.username" @click="window.open(`https://t.me/${selectedChat.username}`, '_blank')"
                                 class="w-full flex items-center gap-3 px-3 py-2 rounded-lg hover:bg-white/5 text-sm text-gray-300">
@@ -2085,10 +2176,29 @@
                                     {{ getSenderInitial(msg) }}
                                 </div>
                                 <div v-else-if="!isOwnMessage(msg) && isGroup" class="w-7 shrink-0"></div>
-                                <div class="message-bubble group relative px-3 py-2 text-sm"
+                                <!-- A deleted message, folded: one line in the bubble's place,
+                                     "Deleted photo · 21:59 · Show". The time is when the archive
+                                     noticed the deletion. Show opens the bubble; a jump to it, a reply
+                                     quote or a search that finds it opens it too (openDeletedMessages). -->
+                                <button v-if="isDeletedFolded(msg)" type="button" class="deleted-pill"
+                                    :data-msg-id="msg.id" aria-expanded="false" :title="deletedNoticedTitle(msg)"
+                                    :style="{ backgroundColor: getMessageBackground(msg), color: 'var(--tg-muted)' }"
+                                    @click.stop="openDeletedMessage(msg)">
+                                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>
+                                    <span class="deleted-pill-what">{{ deletedKindLabel(msg) }}</span>
+                                    <span class="sr-only">, sent {{ formatTime(msg.date) }}</span>
+                                    <template v-if="deletedStamp(msg)">
+                                        <span aria-hidden="true">·</span>
+                                        <span class="sr-only">deletion noticed</span>
+                                        <span>{{ deletedStamp(msg) }}</span>
+                                    </template>
+                                    <span aria-hidden="true">·</span>
+                                    <span class="deleted-pill-show">Show</span>
+                                </button>
+                                <div v-else class="message-bubble group relative px-3 py-2 text-sm"
                                     style="color: var(--tg-text);"
                                     :data-msg-id="msg.id"
-                                    :class="[getBubbleGroupClass(msg, index), initialLoadDone ? 'msg-appear' : '']"
+                                    :class="[getBubbleGroupClass(msg, index), msg.is_deleted ? 'is-deleted' : '', initialLoadDone ? 'msg-appear' : '']"
                                     :style="[getSenderStyle(msg), {'--bubble-bg': getMessageBackground(msg)},
                                         getMessageHighlight(msg) ? { borderLeft: '3px solid ' + getMessageHighlight(msg), background: getMessageHighlight(msg) + '15' } : {}]"
                                     @contextmenu.prevent="openContextMenu($event, 'message', msg)"
@@ -2105,6 +2215,23 @@
                                         class="text-xs font-bold mb-1 cursor-pointer hover:underline" :style="{ color: getSenderNameColor(msg) }"
                                         @contextmenu.prevent="openContextMenu($event, 'sender', msg)">
                                         {{ getSenderName(msg) }}
+                                    </div>
+
+                                    <!-- A deleted message, opened: "Deleted · 21:59" with the time the
+                                         archive noticed. Hide folds it again; in the "Deleted only" list
+                                         "Show in chat" goes to the message among its neighbours. -->
+                                    <div v-if="msg.is_deleted" class="deleted-head-row">
+                                        <span class="deleted-head-group">
+                                            <span class="deleted-head" :title="deletedNoticedTitle(msg)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>{{ deletedHeadText(msg) }}</span>
+                                            <template v-if="deletedOnly">
+                                                <span class="deleted-head-dot" aria-hidden="true">·</span>
+                                                <button type="button" class="deleted-link" @click.stop="showDeletedInChat(msg)">Show in chat</button>
+                                            </template>
+                                            <template v-else-if="deletedFoldable(msg) && !messageSearchQuery.trim()">
+                                                <span class="deleted-head-dot" aria-hidden="true">·</span>
+                                                <button type="button" class="deleted-link" aria-expanded="true" @click.stop="foldDeletedMessage(msg)">Hide</button>
+                                            </template>
+                                        </span>
                                     </div>
 
                                     <!-- Reply Context -->
@@ -2474,7 +2601,6 @@
                                          the flattened msg.text; rows without entities fall through to
                                          the same linkifyText call as before, byte-for-byte. -->
                                     <div class="whitespace-pre-wrap break-words message-text"
-                                        :class="{ 'opacity-50': msg.is_deleted }"
                                         @contextmenu="handleTextContextMenu($event, msg)"
                                         @click="handleSpoilerActivate($event)"
                                         @keydown="handleSpoilerActivate($event)"
@@ -2526,7 +2652,6 @@
                                     <!-- Inline timestamp (Telegram-style: floats inside bubble) -->
                                     <span class="message-time-inline text-[10px] float-right relative ml-2"
                                         :style="{ color: isOwnMessage(msg) ? 'rgba(255,255,255,0.6)' : 'var(--tg-muted)', marginTop: '4px', marginBottom: '-4px' }">
-                                        <span v-if="msg.is_deleted" class="mr-0.5" :title="formatMetadataTimestampTitle('Deleted', msg.deleted_at)">deleted</span>
                                         <button v-if="Number(msg.version_count) > 0"
                                             type="button"
                                             @click.stop="toggleMessageVersions(msg)"
@@ -2858,6 +2983,11 @@
                         <div class="px-4 py-2 space-y-1">
                             <button @click="onToolClick('media')" class="w-full flex items-center gap-3 px-3 py-2 rounded-lg hover:bg-white/5 text-sm text-gray-300">
                                 <i class="fas fa-photo-video w-5 text-center text-tg-muted"></i> Shared Media
+                            </button>
+                            <button v-if="chatDeletedCount > 0" @click="openDeletedOnlyFromProfile" title="Show the deleted messages"
+                                class="w-full flex items-center gap-3 px-3 py-2 rounded-lg hover:bg-white/5 text-sm text-gray-300">
+                                <i class="fas fa-trash-alt w-5 text-center text-tg-muted"></i> Deleted messages
+                                <span class="ml-auto text-sm text-tg-muted">{{ chatDeletedCount.toLocaleString() }}</span>
                             </button>
                             <button v-if="selectedChat.username" @click="window.open(`https://t.me/${selectedChat.username}`, '_blank')"
                                 class="w-full flex items-center gap-3 px-3 py-2 rounded-lg hover:bg-white/5 text-sm text-gray-300">
@@ -4608,6 +4738,13 @@
                 const searchQuery = ref('')
                 const globalMessageResults = ref([])
                 const messageSearchQuery = ref('')
+                // The chat's "Deleted only" list, opened from the profile panel: only the
+                // chat's kept deletions, newest first; the search text narrows them.
+                const deletedOnly = ref(false)
+                // The deleted messages the reader opened with Show, for this session:
+                // "chatId:messageId" keys. A deleted message stays folded to one line
+                // until it is opened here, reached by a jump, or found by a search.
+                const openDeletedMessages = ref({})
                 const lastSearchedQuery = ref('')
                 // Search term for highlighting (strip from: prefixes)
                 const searchHighlightTerm = computed(() =>
@@ -6392,6 +6529,7 @@
                     page.value = 0
                     hasMore.value = true
                     messageSearchQuery.value = ''
+                    deletedOnly.value = false
                     chatStats.value = null
                     pinnedMessages.value = []
                     currentPinnedIndex.value = 0
@@ -6900,7 +7038,7 @@
                         case 'new_message':
                             // Add to messages if we're viewing that chat/topic (deduplicate by ID)
                             if (selectedChat.value?.id === data.chat_id && data.message?.id != null
-                                && messageBelongsToCurrentTopic(data.message)) {
+                                && !deletedOnly.value && messageBelongsToCurrentTopic(data.message)) {
                                 if (!messages.value.some(m => m.id === data.message.id)) {
                                     // Decide before the push whether the user is reading the latest.
                                     const shouldStickToBottom = isNearMessageBottom(messagesContainer.value)
@@ -7677,6 +7815,7 @@
                     contextMode.value = false
                     pendingTargetMsgId.value = null
                     messageSearchQuery.value = ''
+                    deletedOnly.value = false
                     clearTimeout(_scrollUpTimer); _scrollUpTimer = null; scrollNavState.value = 'hidden'
                     showAdvancedSearch.value = false
                     searchDateFrom.value = ''
@@ -7789,7 +7928,8 @@
                 // Check for new messages and deletions
                 let isRefreshing = false
                 const checkForNewMessages = async () => {
-                    if (!selectedChat.value || isRefreshing) return
+                    // The "Deleted only" list is not the live tail: a refresh would mix newest rows into it.
+                    if (!selectedChat.value || isRefreshing || deletedOnly.value) return
 
                     isRefreshing = true
                     const myVersion = chatVersion
@@ -7889,7 +8029,7 @@
 
                         // Use cursor-based pagination (faster) instead of offset
                         // Skip cursor when searching or date-filtering (use offset instead)
-                        if (messages.value.length > 0 && !messageSearchQuery.value && !hasDateFilter) {
+                        if (messages.value.length > 0 && !messageSearchQuery.value && !hasDateFilter && !deletedOnly.value) {
                             // Find the oldest message (messages are sorted newest first)
                             const oldestMsg = messages.value.reduce((oldest, msg) => {
                                 const msgDate = new Date(msg.date)
@@ -7905,13 +8045,15 @@
                             }
                         }
 
-                        if (messageSearchQuery.value || hasDateFilter) {
-                            // Search + date range use offset pagination
+                        if (messageSearchQuery.value || hasDateFilter || deletedOnly.value) {
+                            // Search + date range + deleted-only use offset pagination
                             const offset = page.value * limit
                             url = `/api/chats/${selectedChat.value.id}/messages?limit=${limit}&offset=${offset}`
                             if (messageSearchQuery.value) {
                                 url += `&search=${encodeURIComponent(messageSearchQuery.value)}`
                             }
+                            // "Deleted only": the chat's kept deletions, with or without text.
+                            if (deletedOnly.value) url += '&deleted_only=true'
                             if (searchDateFrom.value) {
                                 url += `&date_from=${encodeURIComponent(searchDateFrom.value + 'T00:00:00')}`
                             }
@@ -8814,12 +8956,22 @@
                 }
 
                 // Phase 6: Profile panel functions
+                // Whether the profile panel is showing (the dock's profile tool, or the phone overlay).
+                const profileOpen = computed(() => (rightDockOpen.value && rightDockMode.value === 'profile') || showProfilePanel.value)
+                // Hover hint on the header's name: what the panel it opens is.
+                const profileButtonTitle = computed(() => {
+                    const type = selectedChat.value?.type
+                    if (type === 'private') return 'User info'
+                    if (type === 'channel') return 'Channel info'
+                    return 'Group info'
+                })
                 const openProfile = async () => {
                     if (!selectedChat.value) return
                     loadChatAvatars(selectedChat.value.id)
                     // Desktop: use dock tab. Mobile: use overlay fallback
                     if (window.innerWidth >= 768) {
-                        onToolClick('profile')
+                        // The header's name only opens the profile; the dock's profile tool toggles it.
+                        if (!(rightDockOpen.value && rightDockMode.value === 'profile')) onToolClick('profile')
                     } else {
                         showProfilePanel.value = true
                     }
@@ -10300,9 +10452,153 @@
                     spoiler.classList.add('tg-spoiler-revealed')
                 }
 
+                // ---- Deleted messages: fold, open, and the "Deleted only" list ----
+                // A bubble folds only when all of it was deleted: an album with one item gone
+                // keeps its live items in view, marked. While the list is a search or the
+                // "Deleted only" list, every hit shows open: it is what was asked for.
+                const deletedFoldable = (msg) => {
+                    if (!msg.is_deleted) return false
+                    if (!msg.raw_data?.grouped_id) return true
+                    return (getAlbumForMessage(msg) || [msg]).every(m => m.is_deleted)
+                }
+                const deletedKey = (msg) => `${msg.chat_id ?? selectedChat.value?.id}:${msg.id}`
+                const isDeletedOpen = (msg) => !!openDeletedMessages.value[deletedKey(msg)]
+                const isDeletedFolded = (msg) =>
+                    deletedFoldable(msg) && !deletedOnly.value && !messageSearchQuery.value.trim() && !isDeletedOpen(msg)
+                // "Deleted photo", by what the message held.
+                const DELETED_KIND = {
+                    photo: 'Deleted photo',
+                    video: 'Deleted video',
+                    video_note: 'Deleted video',
+                    animation: 'Deleted GIF',
+                    voice: 'Deleted voice message',
+                    sticker: 'Deleted sticker',
+                    document: 'Deleted file',
+                    audio: 'Deleted file',
+                }
+                const deletedKindLabel = (msg) => {
+                    if (msg.raw_data?.grouped_id && (getAlbumForMessage(msg) || []).length > 1) return 'Deleted album'
+                    return DELETED_KIND[msg.media?.type] || 'Deleted message'
+                }
+                // The member that carries the deletion time: the message itself, or for a
+                // fully deleted album the first member that has one.
+                const deletedTimeSource = (msg) =>
+                    msg.deleted_at ? msg : ((msg.raw_data?.grouped_id && (getAlbumForMessage(msg) || []).find(m => m.is_deleted && m.deleted_at)) || msg)
+                // When the archive noticed the deletion (deleted_at): "21:59" the day the
+                // message was sent, "Sep 29, 21:59" on a later day, with the year when that
+                // differs too. Empty when the row has no time.
+                const deletedStamp = (msg) => {
+                    const member = deletedTimeSource(msg)
+                    if (!member.deleted_at) return ''
+                    const noticed = moment.utc(member.deleted_at).tz(viewerTimezone.value)
+                    if (!noticed.isValid()) return ''
+                    const sent = moment.utc(msg.date).tz(viewerTimezone.value)
+                    if (noticed.isSame(sent, 'day')) return noticed.format('HH:mm')
+                    return noticed.format(noticed.isSame(sent, 'year') ? 'MMM D, HH:mm' : 'MMM D, YYYY, HH:mm')
+                }
+                // The head of an opened deleted bubble: "Deleted · 21:59", or for an album
+                // with some items gone, "Album item deleted · 21:59".
+                const deletedHeadText = (msg) => {
+                    const what = deletedFoldable(msg) || !msg.raw_data?.grouped_id ? 'Deleted' : 'Album item deleted'
+                    const stamp = deletedStamp(msg)
+                    return stamp ? `${what} · ${stamp}` : what
+                }
+                // The tooltip on the head and the folded line: the time is when the archive
+                // noticed, because Telegram does not say when a message was deleted.
+                const deletedNoticedTitle = (msg) => {
+                    const member = deletedTimeSource(msg)
+                    const noticed = member.deleted_at
+                        ? ` The archive noticed on ${formatDateFull(member.deleted_at)} ${formatTime(member.deleted_at)}.`
+                        : ' The archive kept it.'
+                    return `Deleted in Telegram.${noticed} Telegram does not say when a message was deleted.`
+                }
+                // Show and Hide. Focus follows the control that replaces the pressed one,
+                // so a keyboard user stays on the message.
+                const focusDeletedControl = (msg, selector) => nextTick(() => {
+                    const row = messagesContainer.value?.querySelector(`[data-msg-id="${msg.id}"]`)
+                    const control = row?.matches(selector) ? row : row?.querySelector(selector)
+                    control?.focus()
+                })
+                const openDeletedMessage = (msg) => {
+                    openDeletedMessages.value = { ...openDeletedMessages.value, [deletedKey(msg)]: true }
+                    focusDeletedControl(msg, '.deleted-link')
+                }
+                const foldDeletedMessage = (msg) => {
+                    const next = { ...openDeletedMessages.value }
+                    delete next[deletedKey(msg)]
+                    openDeletedMessages.value = next
+                    focusDeletedControl(msg, '.deleted-pill')
+                }
+                // The count in the profile panel's "Deleted messages" entry, when the chat's figures are in.
+                const chatDeletedCount = computed(() => {
+                    const count = chatStats.value?.deleted_messages
+                    return count == null ? null : Number(count) || 0
+                })
+                // Reload the list from its first page under the current filters (search text, deleted only).
+                const reloadMessageList = async () => {
+                    ++chatVersion
+                    loading.value = false
+                    messages.value = []
+                    page.value = 0
+                    hasMore.value = true
+                    hasMoreNewer.value = false
+                    contextMode.value = false
+                    await searchMessages()
+                }
+                const openDeletedOnly = async () => {
+                    if (!selectedChat.value || deletedOnly.value) return
+                    if (showPinnedOnly.value) closePinnedView()
+                    deletedOnly.value = true
+                    await reloadMessageList()
+                }
+                // From the profile panel; the phone's overlay covers the chat, so it closes.
+                const openDeletedOnlyFromProfile = () => {
+                    showProfilePanel.value = false
+                    openDeletedOnly()
+                }
+                // The way out: back to the chat (and to the search text, if there is one).
+                const closeDeletedOnly = async () => {
+                    deletedOnly.value = false
+                    await reloadMessageList()
+                    if (!messageSearchQuery.value.trim()) scrollToBottom(true)
+                }
+                // "Show in chat" on a message of the list: out of the mode, to the message
+                // among its neighbours, which opens as the jump lands.
+                const showDeletedInChat = async (msg) => {
+                    if (!selectedChat.value) return
+                    const chatId = selectedChat.value.id
+                    deletedOnly.value = false
+                    messageSearchQuery.value = ''
+                    lastSearchedQuery.value = ''
+                    searchMatchCount.value = 0
+                    searchMatchIndex.value = -1
+                    openDeletedMessages.value = { ...openDeletedMessages.value, [deletedKey(msg)]: true }
+                    ++chatVersion
+                    loading.value = false
+                    try {
+                        const ctxRes = await fetch(`/api/chats/${chatId}/messages/${msg.id}/context`, { credentials: 'include' })
+                        if (!ctxRes.ok || selectedChat.value?.id !== chatId) throw new Error(`context ${ctxRes.status}`)
+                        const ctxData = await ctxRes.json()
+                        messages.value = ctxData.messages || []
+                        hasMore.value = ctxData.has_more_older !== false && ctxData.has_older !== false
+                        hasMoreNewer.value = ctxData.has_more_newer !== false && ctxData.has_newer !== false
+                        contextMode.value = true
+                        await nextTick()
+                        scrollToMessage(msg.id)
+                    } catch (e) {
+                        console.error('Show in chat failed:', e)
+                        showToast('Could not open the message in the chat', 'error')
+                        await reloadMessageList()
+                    }
+                }
+
                 const scrollToMessage = (msgId) => {
-                    const exists = sortedMessages.value.some(m => m.id === msgId)
-                    if (exists) {
+                    const target = sortedMessages.value.find(m => m.id === msgId)
+                    if (target) {
+                        // A jump that lands on a folded deleted message opens it: the reader went there to read it.
+                        if (isDeletedFolded(target)) {
+                            openDeletedMessages.value = { ...openDeletedMessages.value, [deletedKey(target)]: true }
+                        }
                         nextTick(() => {
                             const container = messagesContainer.value
                             const el = container.querySelector(`.message-bubble[data-msg-id="${msgId}"]`)
@@ -10998,6 +11294,19 @@
                     renderMessageHtml,
                     handleSpoilerActivate,
                     scrollToMessage,
+                    deletedOnly,
+                    isDeletedFolded,
+                    deletedFoldable,
+                    deletedKindLabel,
+                    deletedStamp,
+                    deletedHeadText,
+                    deletedNoticedTitle,
+                    openDeletedMessage,
+                    foldDeletedMessage,
+                    chatDeletedCount,
+                    openDeletedOnlyFromProfile,
+                    closeDeletedOnly,
+                    showDeletedInChat,
                     messagesContainer,
                     scrollAnchor,
                     handleScroll,
@@ -11158,6 +11467,8 @@
                     profileMembers,
                     profileMembersLoading,
                     openProfile,
+                    profileOpen,
+                    profileButtonTitle,
                     // Timeline (Phase 7)
                     showTimeline,
                     timelineDensity,

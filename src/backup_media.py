@@ -15,7 +15,13 @@ from telethon.tl.types import (
 
 from .avatar_utils import get_avatar_paths
 from .media_integrity import visible_media_root
-from .message_utils import METADATA_ONLY_MEDIA_TYPES, sanitize_media_filename
+from .message_utils import (
+    METADATA_ONLY_MEDIA_TYPES,
+    _link_chat_entry,
+    broken_shared_link_target,
+    finalize_atomic_download,
+    sanitize_media_filename,
+)
 from .parallel_download import (
     ParallelDownloader,
     ParallelDownloadUnavailable,
@@ -275,6 +281,8 @@ class BackupMediaMixin:
             # Set when this call fetched bytes; a link recorded by an earlier run
             # is kept as downloaded even if its target is unreachable (#143).
             attempted_download = False
+            # A broken link an earlier run left: kept even when this download fails.
+            kept_broken_link = False
 
             # Check if deduplication is enabled
             if getattr(self.config, "deduplicate_media", True):
@@ -288,23 +296,13 @@ class BackupMediaMixin:
                 # unreachable (e.g. git-annex object outside the bind mount).
                 # This keeps re-runs idempotent and never rewrites the link
                 # target on a subsequent run (issue #143).
-                if not os.path.lexists(file_path):
-                    if os.path.exists(shared_file_path):
-                        # File exists in shared - create symlink
-                        try:
-                            # Use relative symlink for portability
-                            rel_path = os.path.relpath(shared_file_path, chat_media_dir)
-                            os.symlink(rel_path, file_path)
-                            logger.debug(f"Created symlink for deduplicated media: {file_name}")
-                        except OSError as e:
-                            # Symlink failed (e.g., Windows / unsupported FS).
-                            # The shared file already exists, so copy it into
-                            # the chat dir instead of re-downloading.
-                            logger.warning(f"Symlink failed, copying shared file: {type(e).__name__}")
-                            import shutil
-
-                            shutil.copy2(shared_file_path, file_path)
-                    else:
+                # A chat link whose _shared entry is gone holds nothing and is
+                # not trusted like a live entry: the bytes come back under the
+                # name the link already holds, so the link is never rewritten.
+                missing_target = broken_shared_link_target(file_path, shared_dir)
+                kept_broken_link = bool(missing_target)
+                if not os.path.lexists(file_path) or missing_target:
+                    if not os.path.exists(shared_file_path):
                         # First time seeing this file - download to shared and create symlink.
                         # Capture the actual path returned by download_media: Telethon may
                         # append an extension (e.g. .bin -> .mp4), so the symlink target must
@@ -316,19 +314,10 @@ class BackupMediaMixin:
                         if isinstance(actual_shared_path, str) and actual_shared_path:
                             shared_file_path = actual_shared_path
                         logger.debug(f"Downloaded media to shared: {file_name}")
-
-                        # Create symlink in chat directory
-                        try:
-                            rel_path = os.path.relpath(shared_file_path, chat_media_dir)
-                            os.symlink(rel_path, file_path)
-                        except OSError as e:
-                            # Symlink failed - copy, never move: the blob is already
-                            # published in _shared, so another chat may link to it and a
-                            # move would leave that link pointing at nothing.
-                            logger.warning(f"Symlink failed, copying shared file: {type(e).__name__}")
-                            import shutil
-
-                            shutil.copy2(shared_file_path, file_path)
+                    if os.path.exists(shared_file_path):
+                        # Symlink, or a copy when symlinks fail: the blob is
+                        # never moved out of _shared, another chat may link to it.
+                        _link_chat_entry(shared_file_path, chat_media_dir, file_path, missing_target, logger)
 
                 # Update file_size with actual size from disk (follow symlinks)
                 actual_path = shared_file_path if os.path.exists(shared_file_path) else file_path
@@ -337,7 +326,21 @@ class BackupMediaMixin:
             else:
                 # No deduplication - download directly to chat directory.
                 # lexists short-circuits when a symlink is already recorded.
-                if not os.path.lexists(file_path):
+                # A link left from a deduplicated period whose _shared entry is
+                # gone is the exception: the download lands under the name the
+                # link holds and the link stays as it is.
+                missing_target = broken_shared_link_target(file_path, os.path.join(self.config.media_path, "_shared"))
+                kept_broken_link = bool(missing_target)
+                if missing_target:
+                    attempted_download = True
+                    tmp_file_path = f"{missing_target}.{os.getpid()}.restore.part"
+                    os.makedirs(os.path.dirname(missing_target), exist_ok=True)
+                    returned_path = await self._download_media_to_path(message, tmp_file_path, file_size, chat_id)
+                    finalize_atomic_download(
+                        returned_path if isinstance(returned_path, str) else None, tmp_file_path, missing_target
+                    )
+                    logger.debug(f"Restored the file behind a broken media link: {file_name}")
+                elif not os.path.lexists(file_path):
                     attempted_download = True
                     returned_path = await self._download_media_to_path(message, file_path, file_size, chat_id)
                     # Telethon may append the real extension (.bin -> .jpg):
@@ -355,7 +358,7 @@ class BackupMediaMixin:
             # that produced nothing must not leave a dangling link behind: the
             # link would make every later run skip this media as already there.
             if attempted_download and not os.path.exists(file_path):
-                if os.path.islink(file_path):
+                if os.path.islink(file_path) and not kept_broken_link:
                     os.remove(file_path)
                 logger.warning("Media download produced no file; leaving it pending for a later run")
                 return {

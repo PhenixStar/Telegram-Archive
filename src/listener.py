@@ -17,7 +17,7 @@ import json
 import logging
 import os
 from collections import deque
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from telethon import TelegramClient, events
@@ -35,7 +35,7 @@ from telethon.utils import get_peer_id
 
 from .avatar_utils import get_avatar_paths
 from .backup_media import media_download_allowed
-from .config import Config
+from .config import Config, sync_deletions_edits_window
 from .db import DatabaseAdapter, create_adapter
 from .media_integrity import check_complete_download, declared_document_size
 from .message_utils import (
@@ -52,8 +52,14 @@ from .message_utils import (
 from .realtime import NotificationType, RealtimeNotifier
 from .rich_message import effective_message_text, render_rich_message, rich_message_of, rich_message_payload
 from .telegram_backup import call_with_flood_retry, complete_rich_message
+from .update_state import remember_saved_state, resume_saved_state
 
 logger = logging.getLogger(__name__)
+
+# How often a running listener stamps ``listener_heartbeat`` (and any changed
+# listener state) in the metadata table. ``telegram-archive status`` counts a
+# listener as running only while that stamp is fresh (src/status.py).
+LISTENER_HEARTBEAT_SECONDS = 30
 
 
 class MassOperationProtector:
@@ -109,6 +115,8 @@ class MassOperationProtector:
             "rate_limits_triggered": 0,
             "chats_rate_limited": set(),
         }
+        # When the limiter last tripped (UTC), for monitoring (listener_last_rate_limit).
+        self.last_trip_at: datetime | None = None
 
     def start(self):
         """Start the protector."""
@@ -164,6 +172,10 @@ class MassOperationProtector:
         blocked, reason = self.is_blocked(chat_id)
         if blocked:
             self.stats["operations_blocked"] += 1
+            # Count it against the chat's block too, or the shutdown summary
+            # reports only the operations that tripped the limit.
+            blocked_until, block_reason, blocked_count = self._blocked[chat_id]
+            self._blocked[chat_id] = (blocked_until, block_reason, blocked_count + 1)
             return False, f"RATE LIMITED: {reason}"
 
         # Record this operation
@@ -182,6 +194,7 @@ class MassOperationProtector:
             self.stats["rate_limits_triggered"] += 1
             self.stats["operations_blocked"] += 1
             self.stats["chats_rate_limited"].add(chat_id)
+            self.last_trip_at = datetime.now(UTC)
 
             logger.warning("=" * 70)
             logger.warning("🛡️ RATE LIMIT TRIGGERED")
@@ -275,6 +288,14 @@ class TelegramListener:
         # Real-time notifier for viewer WebSocket updates
         self._notifier: RealtimeNotifier | None = None
 
+        # Stamps listener_heartbeat while run() runs (see _heartbeat_loop).
+        self._heartbeat_task: asyncio.Task | None = None
+        # When any handler last ran (UTC). Kept in memory and written with the
+        # heartbeat, so a busy chat costs no extra database write.
+        self._last_update_at: datetime | None = None
+        # The listener state values last written by _write_listener_state.
+        self._written_state: dict[str, str] = {}
+
         # Statistics
         self.stats = {
             "edits_received": 0,
@@ -283,6 +304,7 @@ class TelegramListener:
             "deletions_received": 0,
             "deletions_applied": 0,
             "deletions_skipped": 0,  # Skipped due to LISTEN_DELETIONS=false
+            "deletions_blocked": 0,  # Refused by the rate limiter, not applied
             "new_messages_received": 0,
             "new_messages_saved": 0,
             "bursts_intercepted": 0,
@@ -355,6 +377,8 @@ class TelegramListener:
                 **self.config.get_telegram_client_kwargs(),
             )
             self._owns_client = True
+            # Before connect(): Telethon's keepalive overwrites the saved update state.
+            await remember_saved_state(self.client)
 
             # Connect and authenticate
             await self.client.connect()
@@ -382,6 +406,17 @@ class TelegramListener:
         self._register_handlers()
 
         logger.info("Event handlers registered")
+
+        # Ask Telegram for what this client missed, now that every handler is
+        # attached. On the client's first listener start the difference begins
+        # from the update state saved in the session file, so edits and
+        # deletions made while the process was down are replayed through the
+        # handlers above (deletions still need LISTEN_DELETIONS=true and count
+        # against the rate limiter). A TooLong answer drops the gap;
+        # update_state logs it, and SYNC_DELETIONS_EDITS recovers it.
+        await resume_saved_state(self.client)
+        await self.client.catch_up()
+        logger.info("Catch-up requested")
 
     async def _load_tracked_chats(self) -> None:
         """Load list of chat IDs we're backing up (to filter events)."""
@@ -771,6 +806,70 @@ class TelegramListener:
             logger.error(f"Error downloading media: {e}")
             return None
 
+    def _log_blocked_deletions(self, message_ids: list[int]) -> None:
+        """One WARNING per deletion event the rate limiter refused, with the message ids.
+
+        The archive keeps these messages as they were; only a SYNC_DELETIONS_EDITS
+        pass records them.
+        """
+        days = sync_deletions_edits_window(self.config)
+        if self.config.sync_deletions_edits is True and days > 0:
+            recovery = (
+                f"SYNC_DELETIONS_EDITS is on with SYNC_DELETIONS_EDITS_DAYS={days:g}, so the next backup "
+                f"records those posted in the last {days:g} days; older ones only on a full pass "
+                "(SYNC_DELETIONS_EDITS_DAYS=0)"
+            )
+        elif self.config.sync_deletions_edits is True:
+            recovery = "SYNC_DELETIONS_EDITS is on, so the next backup records them"
+        else:
+            recovery = "SYNC_DELETIONS_EDITS is off, so they stay unrecorded; enable it for a backup run to record them"
+        logger.warning(
+            f"🛡️ Rate limiter blocked {len(message_ids)} deletion(s), not applied, message ids: "
+            f"{', '.join(str(message_id) for message_id in message_ids)}. {recovery}"
+        )
+
+    async def _heartbeat_loop(self) -> None:
+        """Stamp ``listener_heartbeat`` every LISTENER_HEARTBEAT_SECONDS while run() runs.
+
+        ``listener_active_since`` is cleared on a clean stop only, so without the
+        stamp a killed container or a power cut would read as a running
+        listener. One small write every 30 seconds, no content, plus the
+        listener state of ``_write_listener_state`` when it changed.
+        """
+        while True:
+            await self._write_listener_state(heartbeat=True)
+            await asyncio.sleep(LISTENER_HEARTBEAT_SECONDS)
+
+    async def _write_listener_state(self, *, heartbeat: bool) -> None:
+        """Write the heartbeat and whatever listener state changed since the last write.
+
+        ``listener_last_update`` is when a handler last ran,
+        ``listener_deletions_blocked`` how many deletions the rate limiter
+        refused since this listener started, and ``listener_last_rate_limit``
+        when it last tripped. src/status.py reads them for
+        ``telegram-archive status``. A value is written only when it changed,
+        so an idle listener writes the heartbeat alone, and a failed write is
+        retried at the next beat.
+        """
+        values: dict[str, str] = {}
+        if self._last_update_at is not None:
+            values["listener_last_update"] = self._last_update_at.isoformat()
+        values["listener_deletions_blocked"] = str(self.stats["deletions_blocked"])
+        if self._protector.last_trip_at is not None:
+            values["listener_last_rate_limit"] = self._protector.last_trip_at.isoformat()
+        if heartbeat:
+            values["listener_heartbeat"] = datetime.now(UTC).isoformat()
+        for name, value in values.items():
+            if name != "listener_heartbeat" and self._written_state.get(name) == value:
+                continue
+            try:
+                await asyncio.wait_for(self.db.set_metadata(name, value), timeout=10)
+                self._written_state[name] = value
+            except Exception as e:
+                # Debug only: a database outage already logs elsewhere, and this
+                # runs every 30 seconds.
+                logger.debug(f"Could not write the listener state: {type(e).__name__}")
+
     def _register_handlers(self) -> None:
         """Register Telethon event handlers."""
 
@@ -783,6 +882,7 @@ class TelegramListener:
             The background processor applies them after the buffer delay,
             allowing burst detection BEFORE any data is modified.
             """
+            self._last_update_at = datetime.now(UTC)
             # Check if edits are enabled
             if not self.config.listen_edits:
                 return
@@ -855,6 +955,7 @@ class TelegramListener:
             Rate-limited: if too many deletions occur in a short time,
             further deletions are blocked to protect the backup.
             """
+            self._last_update_at = datetime.now(UTC)
             # Check if deletions are enabled (DEFAULT: FALSE; opt-in mirror mode)
             if not self.config.listen_deletions:
                 if event.deleted_ids:
@@ -862,6 +963,8 @@ class TelegramListener:
                     logger.debug(f"⏭️ Deletion skipped (LISTEN_DELETIONS=false): {len(event.deleted_ids)} messages")
                 return
 
+            # Ids the rate limiter refused in this event, logged together below.
+            blocked_ids: list[int] = []
             try:
                 # Note: event.chat_id might be None for some deletion events
                 chat_id = event.chat_id
@@ -892,6 +995,8 @@ class TelegramListener:
                             allowed, reason = self._protector.check_operation(resolved, "deletion")
                             if not allowed:
                                 self.stats["operations_discarded"] += 1
+                                self.stats["deletions_blocked"] += 1
+                                blocked_ids.append(msg_id)
                                 continue
 
                             await self._apply_message_deletion(resolved, msg_id)
@@ -909,6 +1014,8 @@ class TelegramListener:
 
                     if not allowed:
                         self.stats["operations_discarded"] += 1
+                        self.stats["deletions_blocked"] += 1
+                        blocked_ids.append(msg_id)
                         continue
 
                     # Apply the deletion immediately
@@ -918,6 +1025,9 @@ class TelegramListener:
             except Exception as e:
                 self.stats["errors"] += 1
                 logger.error(f"Error processing deletion event: {e}", exc_info=True)
+            finally:
+                if blocked_ids:
+                    self._log_blocked_deletions(blocked_ids)
 
         @self.client.on(events.NewMessage)
         async def on_new_message(event: events.NewMessage.Event) -> None:
@@ -927,6 +1037,7 @@ class TelegramListener:
             If LISTEN_NEW_MESSAGES is enabled, saves messages to database in real-time.
             Otherwise, just tracks chat IDs for edits/deletions.
             """
+            self._last_update_at = datetime.now(UTC)
             try:
                 chat_id = self._get_marked_id(event.chat_id)
 
@@ -1140,6 +1251,7 @@ class TelegramListener:
 
             Only active if LISTEN_CHAT_ACTIONS is enabled.
             """
+            self._last_update_at = datetime.now(UTC)
             if not self.config.listen_chat_actions:
                 return
 
@@ -1296,6 +1408,7 @@ class TelegramListener:
             This catches when messages are pinned or unpinned in real-time
             and updates the is_pinned field in the database.
             """
+            self._last_update_at = datetime.now(UTC)
             try:
                 # Get chat ID based on the update type
                 if isinstance(event, UpdatePinnedChannelMessages):
@@ -1360,8 +1473,13 @@ class TelegramListener:
         # Write listener status to database (for viewer to display)
         try:
             await self.db.set_metadata("listener_active_since", datetime.now().isoformat())
+            # The blocked-deletion count is per listener start; the heartbeat
+            # writes it again only when it changes.
+            await self.db.set_metadata("listener_deletions_blocked", "0")
+            self._written_state["listener_deletions_blocked"] = "0"
         except Exception as e:
             logger.warning(f"Could not write listener status to DB: {e}")
+        self._heartbeat_task = asyncio.create_task(self._heartbeat_loop(), name="listener_heartbeat")
 
         logger.info("=" * 70)
         logger.info("🎧 Real-time listener started with RATE LIMITING")
@@ -1376,6 +1494,20 @@ class TelegramListener:
             logger.info("Listener cancelled")
         finally:
             self._running = False
+            if self._heartbeat_task:
+                self._heartbeat_task.cancel()
+                try:
+                    await self._heartbeat_task
+                except asyncio.CancelledError:
+                    pass
+                self._heartbeat_task = None
+            # Keep the counts and the last update of the final seconds. One
+            # overall bound, so a database outage at shutdown cannot hold up
+            # clearing listener_active_since.
+            try:
+                await asyncio.wait_for(self._write_listener_state(heartbeat=False), timeout=10)
+            except Exception:
+                pass
             # Clear listener status when stopped
             try:
                 await self.db.set_metadata("listener_active_since", "")
@@ -1449,6 +1581,7 @@ class TelegramListener:
             logger.info("   🛡️ Protection:")
             logger.info(f"      Rate limits triggered: {protector_stats['rate_limits_triggered']}")
             logger.info(f"      Operations blocked: {protector_stats['operations_blocked']}")
+            logger.info(f"      Deletions blocked (not applied): {self.stats['deletions_blocked']}")
             logger.info(f"      Chats rate-limited: {protector_stats['chats_rate_limited']}")
 
             if self.stats["errors"]:

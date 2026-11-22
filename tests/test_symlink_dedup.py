@@ -258,15 +258,13 @@ class TestProcessMediaDedupSymlink(unittest.TestCase):
 
         file_name = "video_xyz.mp4"
 
-        # Reproduce the user's git-annex-style layout: chat dir holds a
-        # symlink pointing at a target that is unreachable from this process.
-        old_target = os.path.join(shared_dir, "old_deleted_file.mp4")
+        # Reproduce the user's git-annex-style layout: the _shared entry is
+        # itself a link into an object store this process cannot see.
+        annex_entry = os.path.join(shared_dir, "old_deleted_file.mp4")
         chat_link = os.path.join(chat_dir, file_name)
-        with open(old_target, "w") as f:
-            f.write("old")
-        os.symlink(os.path.relpath(old_target, chat_dir), chat_link)
+        os.symlink("/nonexistent-annex/objects/old_deleted_file.mp4", annex_entry)
+        os.symlink(os.path.relpath(annex_entry, chat_dir), chat_link)
         original_target = os.readlink(chat_link)
-        os.remove(old_target)
 
         # Confirm the symlink is present but its target is unreachable.
         self.assertTrue(os.path.lexists(chat_link))
@@ -294,6 +292,61 @@ class TestProcessMediaDedupSymlink(unittest.TestCase):
         # rewritten or replaced.
         self.assertTrue(os.path.islink(chat_link))
         self.assertEqual(os.readlink(chat_link), original_target)
+
+    def test_process_media_fills_a_broken_link_under_its_own_name(self):
+        """A chat link whose _shared entry is gone holds nothing: the media is
+        downloaded again and lands under the name the link already holds, so the
+        link itself is never rewritten."""
+        shared_dir = os.path.join(self.media_path, "_shared")
+        chat_dir = os.path.join(self.media_path, "300")
+        os.makedirs(shared_dir)
+        os.makedirs(chat_dir)
+        file_name = "video_xyz.mp4"
+        gone = os.path.join(shared_dir, "old_deleted_file.mp4")
+        chat_link = os.path.join(chat_dir, file_name)
+        os.symlink(os.path.relpath(gone, chat_dir), chat_link)
+        original_target = os.readlink(chat_link)
+
+        async def fake_download(message, path, *args, **kwargs):
+            with open(path, "wb") as f:
+                f.write(b"fresh bytes")
+            return path
+
+        download_mock = AsyncMock(side_effect=fake_download)
+        self.backup.client.download_media = download_mock
+        self.backup._get_media_type = MagicMock(return_value="video")
+        self.backup._get_media_filename = MagicMock(return_value=file_name)
+        self.backup._get_media_size = MagicMock(return_value=1024)
+
+        result = self._run(self.backup._process_media(self._make_message(msg_id=20, file_id="xyz"), 300))
+
+        self.assertTrue(result["downloaded"])
+        download_mock.assert_awaited_once()
+        self.assertEqual(os.readlink(chat_link), original_target)
+        with open(chat_link, "rb") as f:
+            self.assertEqual(f.read(), b"fresh bytes")
+
+    def test_a_failed_refetch_keeps_the_broken_link_in_place(self):
+        """A download that produced nothing must not delete the link an earlier
+        run left: the next run retries from the same name."""
+        shared_dir = os.path.join(self.media_path, "_shared")
+        chat_dir = os.path.join(self.media_path, "300")
+        os.makedirs(shared_dir)
+        os.makedirs(chat_dir)
+        file_name = "video_xyz.mp4"
+        chat_link = os.path.join(chat_dir, file_name)
+        os.symlink(os.path.join("..", "_shared", file_name), chat_link)
+
+        self.backup.client.download_media = AsyncMock(return_value=None)
+        self.backup._get_media_type = MagicMock(return_value="video")
+        self.backup._get_media_filename = MagicMock(return_value=file_name)
+        self.backup._get_media_size = MagicMock(return_value=1024)
+
+        result = self._run(self.backup._process_media(self._make_message(msg_id=20, file_id="xyz"), 300))
+
+        self.assertFalse(result["downloaded"])
+        self.assertTrue(os.path.islink(chat_link))
+        self.assertEqual(os.readlink(chat_link), os.path.join("..", "_shared", file_name))
 
 
 class TestVerifyCleanupDanglingSymlink(unittest.TestCase):
@@ -341,13 +394,11 @@ class TestVerifyCleanupDanglingSymlink(unittest.TestCase):
         os.makedirs(shared_dir)
 
         # Reproduce the dangling-symlink layout.
-        old_target = os.path.join(shared_dir, "deleted.jpg")
+        annex_entry = os.path.join(shared_dir, "deleted.jpg")
         dangling_link = os.path.join(chat_dir, "photo.jpg")
-        with open(old_target, "w") as f:
-            f.write("old")
-        os.symlink(os.path.relpath(old_target, chat_dir), dangling_link)
+        os.symlink("/nonexistent-annex/objects/deleted.jpg", annex_entry)
+        os.symlink(os.path.relpath(annex_entry, chat_dir), dangling_link)
         original_target = os.readlink(dangling_link)
-        os.remove(old_target)
 
         self.assertTrue(os.path.lexists(dangling_link))
         self.assertFalse(os.path.exists(dangling_link))
@@ -576,12 +627,12 @@ class TestListenerDownloadMediaDedup(unittest.TestCase):
         return msg
 
     def test_listener_dedup_preserves_dangling_when_shared_exists(self):
-        """An existing chat-dir symlink is preserved as-is, even if dangling.
+        """A chat link whose _shared entry is gone is repaired, never rewritten.
 
-        Even when a candidate shared file is present at the expected path, the
-        listener trusts the chat-dir symlink that was already recorded. This
-        avoids rewriting symlink targets across runs (issue #143) when content
-        is managed by an external system like git-annex.
+        The link's own text is kept byte for byte (issue #143: symlink targets
+        are never rewritten across runs). The shared file of the same media,
+        already present under its clean name, is placed under the name the link
+        holds, so the link resolves again without a download.
         """
         chat_id = 100
         shared_dir = os.path.join(self.media_path, "_shared")
@@ -599,11 +650,8 @@ class TestListenerDownloadMediaDedup(unittest.TestCase):
             f.write(b"shared data")
 
         old_target = os.path.join(shared_dir, "old_gone.jpg")
-        with open(old_target, "w") as f:
-            f.write("old")
         os.symlink(os.path.relpath(old_target, chat_dir), chat_file)
         original_target = os.readlink(chat_file)
-        os.remove(old_target)
 
         self.assertTrue(os.path.lexists(chat_file))
         self.assertFalse(os.path.exists(chat_file))
@@ -617,6 +665,9 @@ class TestListenerDownloadMediaDedup(unittest.TestCase):
         self.assertIsNotNone(result)
         self.assertTrue(os.path.islink(chat_file))
         self.assertEqual(os.readlink(chat_file), original_target)
+        with open(chat_file, "rb") as f:
+            self.assertEqual(f.read(), b"shared data")
+        self.listener.client.download_media.assert_not_awaited()
 
     def test_listener_dedup_copy2_fallback_when_symlink_fails(self):
         """Listener uses shutil.copy2 when symlink fails on shared-exists path."""
@@ -695,12 +746,11 @@ class TestListenerDownloadMediaDedup(unittest.TestCase):
         file_name = "doc_abc.pdf"
         chat_file = os.path.join(chat_dir, file_name)
 
-        old_target = os.path.join(shared_dir, "old.pdf")
-        with open(old_target, "w") as f:
-            f.write("old")
-        os.symlink(os.path.relpath(old_target, chat_dir), chat_file)
+        # The _shared entry is a link into an object store not mounted here.
+        annex_entry = os.path.join(shared_dir, "old.pdf")
+        os.symlink("/nonexistent-annex/objects/old.pdf", annex_entry)
+        os.symlink(os.path.relpath(annex_entry, chat_dir), chat_file)
         original_target = os.readlink(chat_file)
-        os.remove(old_target)
 
         self.assertTrue(os.path.lexists(chat_file))
         self.assertFalse(os.path.exists(chat_file))
@@ -788,12 +838,11 @@ class TestBackupDedupSharedExistsPreUnlink(unittest.TestCase):
         return msg
 
     def test_shared_exists_preserves_existing_chat_symlink(self):
-        """An existing chat-dir symlink is preserved even when shared file is present.
+        """A chat link whose _shared entry is gone is restored, never rewritten.
 
-        Once the chat directory records a symlink for a media name, we treat
-        it as authoritative -- we never rewrite its target on a subsequent
-        run, even if the candidate shared file exists. Idempotent rerun
-        contract from issue #143.
+        The link keeps its own target (issue #143: targets are never rewritten
+        across runs) and the shared file present under the clean name is
+        placed under the name the link holds.
         """
         chat_id = 800
         shared_dir = os.path.join(self.media_path, "_shared")
@@ -809,11 +858,8 @@ class TestBackupDedupSharedExistsPreUnlink(unittest.TestCase):
             f.write(b"shared photo data")
 
         old_target = os.path.join(shared_dir, "old_deleted.jpg")
-        with open(old_target, "w") as f:
-            f.write("old")
         os.symlink(os.path.relpath(old_target, chat_dir), chat_file)
         original_target = os.readlink(chat_file)
-        os.remove(old_target)
 
         self.assertFalse(os.path.exists(chat_file))
         self.assertTrue(os.path.lexists(chat_file))
@@ -828,6 +874,8 @@ class TestBackupDedupSharedExistsPreUnlink(unittest.TestCase):
         self.assertIsNotNone(result)
         self.assertTrue(os.path.islink(chat_file))
         self.assertEqual(os.readlink(chat_file), original_target)
+        with open(chat_file, "rb") as f:
+            self.assertEqual(f.read(), b"shared photo data")
 
     def test_shared_exists_copy2_fallback_when_symlink_fails(self):
         """When shared file exists but symlink fails, use shutil.copy2 instead of re-downloading."""

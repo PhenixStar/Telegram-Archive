@@ -1083,3 +1083,31 @@ async def test_upsert_truncated_read_keeps_the_archived_row_whatever_edit_it_car
     assert message.edit_date == archived_edit_date
     assert raw["rich_message"] == {"blocks": [{"type": "text", "text": archived_text}]}
     assert versions == []
+
+
+@pytest.mark.asyncio
+async def test_deleted_only_lists_kept_deletions_of_that_chat_and_counts_them(sqlite_adapter):
+    when = datetime(2026, 6, 26, 16, 0)
+    await sqlite_adapter.insert_message({"id": 50, "chat_id": 310, "date": when, "text": "alpha keep"})
+    await sqlite_adapter.insert_message({"id": 51, "chat_id": 310, "date": when.replace(minute=1), "text": "alpha gone"})
+    await sqlite_adapter.insert_message({"id": 52, "chat_id": 310, "date": when.replace(minute=2), "text": "beta gone"})
+    # Same message id in another chat: a list that leaked across chats could not hide behind the id.
+    await sqlite_adapter.insert_message({"id": 51, "chat_id": 311, "date": when, "text": "other chat gone"})
+    await sqlite_adapter.mark_message_deleted(310, 51, datetime(2026, 6, 27, 9, 30))
+    await sqlite_adapter.mark_message_deleted(310, 52, datetime(2026, 6, 26, 16, 10))
+    await sqlite_adapter.mark_message_deleted(311, 51, datetime(2026, 6, 27, 9, 30))
+
+    plain = await sqlite_adapter.get_messages_paginated(310, limit=10)
+    assert [m["id"] for m in plain] == [52, 51, 50]
+
+    kept = await sqlite_adapter.get_messages_paginated(310, limit=10, deleted_only=True)
+    assert [(m["id"], m["is_deleted"]) for m in kept] == [(52, 1), (51, 1)]
+    assert all(m["deleted_at"] is not None for m in kept)
+
+    narrowed = await sqlite_adapter.get_messages_paginated(310, limit=10, search="alpha", deleted_only=True)
+    assert [m["id"] for m in narrowed] == [51]
+    assert await sqlite_adapter.get_messages_paginated(310, limit=10, search="keep", deleted_only=True) == []
+
+    assert (await sqlite_adapter.get_chat_stats(310))["deleted_messages"] == 2
+    assert (await sqlite_adapter.get_chat_stats(311))["deleted_messages"] == 1
+    assert (await sqlite_adapter.get_chat_stats(999))["deleted_messages"] == 0

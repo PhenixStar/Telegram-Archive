@@ -204,6 +204,14 @@ class TelegramConnection:
             **self.config.get_telegram_client_kwargs(),
         )
 
+        # Read the saved update state before connect() lets the keepalive
+        # overwrite it; listener.connect() loads it after attaching its handlers,
+        # so updates missed during a restart are replayed. Listener only.
+        if getattr(self.config, "enable_listener", False) is True:
+            from .update_state import remember_saved_state
+
+            await remember_saved_state(self._client)
+
         # Enable WAL mode for session DB to handle concurrent access
         self._enable_wal_mode()
 
@@ -225,8 +233,10 @@ class TelegramConnection:
             if restored:
                 logger.info("Session restored. Will retry on next scheduler cycle.")
             logger.error("❌ Session not authorized!")
-            logger.error("Please run the authentication setup first:")
+            logger.error("Log in to Telegram once before the archiver can run:")
             logger.error("  Docker: ./init_auth.bat (Windows) or ./init_auth.sh (Linux/Mac)")
+            logger.error("  Any Docker host: run the image once with -it, the same env and volumes,")
+            logger.error("    and the command: python -m src auth   (add --qr if the code never arrives)")
             logger.error("  Local:  python -m src.setup_auth")
             logger.error("  Non-interactive: python scripts/auth_noninteractive.py send")
             raise RuntimeError("Session not authorized. Please run authentication setup.")
