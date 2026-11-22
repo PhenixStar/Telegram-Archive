@@ -68,7 +68,7 @@ class TestSyncDeletionsPairsById:
 
         db.delete_message.assert_not_awaited()
         db.mark_message_deleted.assert_not_awaited()
-        db.update_message_text.assert_awaited_once_with(-100, 3, "new three", edited)
+        db.update_message_text.assert_awaited_once_with(-100, 3, "new three", edited, text_may_be_truncated=False)
 
 
 # ---------------------------------------------------------------------------

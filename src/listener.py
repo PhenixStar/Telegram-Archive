@@ -50,8 +50,8 @@ from .message_utils import (
     utcnow_naive,
 )
 from .realtime import NotificationType, RealtimeNotifier
-from .rich_message import effective_message_text
-from .telegram_backup import call_with_flood_retry
+from .rich_message import effective_message_text, render_rich_message, rich_message_of, rich_message_payload
+from .telegram_backup import call_with_flood_retry, complete_rich_message
 
 logger = logging.getLogger(__name__)
 
@@ -799,6 +799,11 @@ class TelegramListener:
                     return
 
                 self.stats["edits_received"] += 1
+                # A Rich Text Editor tree that arrived cut short is completed
+                # first; when that fails the edit says its text may be
+                # truncated, so a text that is a prefix of the archived one
+                # replaces nothing.
+                whole = await complete_rich_message(self.client, message)
                 new_text = effective_message_text(message)
                 edit_date = message.edit_date
 
@@ -817,6 +822,7 @@ class TelegramListener:
                     message_id=message.id,
                     new_text=new_text,
                     edit_date=edit_date,
+                    text_may_be_truncated=not whole,
                 )
                 if outcome != "applied":
                     self.stats["edits_skipped"] += 1
@@ -991,6 +997,13 @@ class TelegramListener:
                     await self.db.upsert_user(user_data)
                     sender_user = user_data
 
+                # A long Rich Text Editor message arrives with a partial block
+                # tree; the rest of it is fetched here so the row holds the
+                # whole text. When the fetch fails the tree stays partial and
+                # the row says so, so an archived text that starts with this
+                # one stays.
+                whole = await complete_rich_message(self.client, message)
+
                 message_data = {
                     "id": message.id,
                     "chat_id": chat_id,
@@ -1005,7 +1018,22 @@ class TelegramListener:
                     "edit_date": message.edit_date,
                     "raw_data": {},
                     "is_outgoing": 1 if message.out else 0,
+                    # A tree still cut short: an archived text that starts with this one stays.
+                    "text_may_be_truncated": not whole,
                 }
+
+                # Rich Text Editor messages (upstream #471): the wire text is
+                # empty and the content is a block tree. Render it into the same
+                # text + raw_text/entities contract the sweep uses, and keep the
+                # tree itself.
+                rich = rich_message_of(message)
+                if rich is not None:
+                    rich_text, rich_entities = render_rich_message(rich)
+                    message_data["text"] = rich_text
+                    message_data["raw_data"]["raw_text"] = rich_text
+                    if rich_entities:
+                        message_data["raw_data"]["entities"] = rich_entities
+                    message_data["raw_data"]["rich_message"] = rich_message_payload(rich)
 
                 # Capture grouped_id for album detection (multiple photos/videos sent together)
                 if message.grouped_id:
@@ -1084,9 +1112,10 @@ class TelegramListener:
                 # viewer can render sender name + media immediately instead of a bare row
                 # until the next poll: flat user fields + nested media dict). message_data
                 # itself is left untouched since it was already passed to db.insert_message.
+                # The truncation flag is a rule for the writer, not a row field.
                 if self._notifier:
                     ws_message = {
-                        **message_data,
+                        **{key: value for key, value in message_data.items() if key != "text_may_be_truncated"},
                         "first_name": sender_user["first_name"] if sender_user else None,
                         "last_name": sender_user["last_name"] if sender_user else None,
                         "username": sender_user["username"] if sender_user else None,

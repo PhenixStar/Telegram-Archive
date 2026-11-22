@@ -2217,14 +2217,28 @@
                                                             loading="lazy"
                                                             class="w-full h-full object-cover"
                                                             @error="handleImageError($event, albumMsg)">
-                                                        <video v-else-if="albumMsg.media?.type === 'video'"
+                                                        <!-- A video is its still (videoStillUrl), never a <video>:
+                                                             a <video> is free to ask for its file as soon as it is
+                                                             drawn, and over HTTP/1.1 a browser allows about six
+                                                             connections to one host, so a chat of clips can hold
+                                                             them all and leave the photos and the older messages
+                                                             waiting. The lightbox plays the file. -->
+                                                        <img v-else-if="albumMsg.media?.type === 'video' && !videoStillFailed(albumMsg) && !videoFileMissing(albumMsg)"
+                                                            :key="videoStillUrl(albumMsg)"
+                                                            :src="videoStillUrl(albumMsg)"
+                                                            alt=""
+                                                            loading="lazy"
                                                             class="w-full h-full object-cover"
-                                                            :poster="getVideoThumbUrl(albumMsg)"
-                                                            preload="none">
-                                                            <source :src="getMediaUrl(albumMsg)" type="video/mp4">
-                                                        </video>
+                                                            @error="failVideoStill(albumMsg)">
+                                                        <!-- The file itself is gone: the Missing placeholder takes the tile. -->
+                                                        <div v-else-if="albumMsg.media?.type === 'video' && videoFileMissing(albumMsg)"
+                                                            class="w-full h-full flex items-center justify-center text-[10px] text-gray-400 text-center px-1">
+                                                            Media not found
+                                                        </div>
+                                                        <!-- No still: the tile keeps its tint and the play mark. -->
+                                                        <div v-else-if="albumMsg.media?.type === 'video'" class="w-full h-full bg-gray-700"></div>
                                                         <!-- Video indicator overlay -->
-                                                        <div v-if="albumMsg.media?.type === 'video'" 
+                                                        <div v-if="albumMsg.media?.type === 'video' && !videoFileMissing(albumMsg)"
                                                             class="absolute inset-0 flex items-center justify-center bg-black/20">
                                                             <svg class="w-10 h-10 text-white/90" fill="currentColor" viewBox="0 0 24 24">
                                                                 <path d="M8 5v14l11-7z"/>
@@ -2380,14 +2394,31 @@
                                             @contextmenu.prevent.stop="openContextMenu($event, 'image-in-message', msg)"
                                             @touchstart="startLongPress($event, 'image-in-message', msg)"
                                             @touchend="cancelLongPress" @touchmove="cancelLongPress">
-                                            <video preload="none"
-                                                :poster="getVideoThumbUrl(msg)"
-                                                class="rounded-lg max-h-64 w-full pointer-events-none"
-                                                @error="handleMediaError($event, msg)">
-                                                <source :src="getMediaUrl(msg)" type="video/mp4">
-                                            </video>
+                                            <!-- The clip's still, never a <video> (videoStillUrl): a
+                                                 <video> is free to ask for its file as soon as it is drawn,
+                                                 and over HTTP/1.1 a browser allows about six connections to
+                                                 one host, so a chat of clips can hold them all and leave the
+                                                 photos and the older messages waiting. The lightbox plays the
+                                                 file. -->
+                                            <img v-if="!videoStillFailed(msg) && !videoFileMissing(msg)"
+                                                :key="videoStillUrl(msg)"
+                                                :src="videoStillUrl(msg)"
+                                                alt=""
+                                                loading="lazy"
+                                                class="rounded-lg max-h-64 w-full object-cover pointer-events-none"
+                                                @error="failVideoStill(msg)">
+                                            <!-- The file itself is gone: the Missing placeholder takes the bubble. -->
+                                            <div v-else-if="videoFileMissing(msg)"
+                                                class="flex items-center gap-2 text-gray-400 text-sm py-2">
+                                                <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8v4m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"></path>
+                                                </svg>
+                                                <span>Media not found</span>
+                                            </div>
+                                            <!-- No still: the box keeps its tint and the play mark. -->
+                                            <div v-else class="rounded-lg max-h-64 w-full h-40 bg-gray-700"></div>
                                             <!-- Play overlay -->
-                                            <div class="absolute inset-0 flex items-center justify-center bg-black/20 group-hover:bg-black/40 transition-colors rounded-lg">
+                                            <div v-if="!videoFileMissing(msg)" class="absolute inset-0 flex items-center justify-center bg-black/20 group-hover:bg-black/40 transition-colors rounded-lg">
                                                 <div class="w-14 h-14 bg-white/90 rounded-full flex items-center justify-center shadow-lg">
                                                     <svg class="w-8 h-8 text-gray-800 ml-1" fill="currentColor" viewBox="0 0 24 24">
                                                         <path d="M8 5v14l11-7z"/>
@@ -9218,6 +9249,37 @@
                     return `/media/thumb/${size}/${folder}/${filename}`
                 }
 
+                // A video in the chat is a still, never a <video> that may ask for
+                // its file. A <video> is free to request every clip the moment the
+                // chat is drawn, and over HTTP/1.1 a browser allows about six
+                // connections to one host: the clips can hold them all, and the
+                // chat's photos and its request for older messages wait behind
+                // them. The lightbox plays the file.
+                // A still the server cannot make leaves the tinted box and the play
+                // mark; one byte of the file then tells whether the file itself is
+                // gone from the disk, and a gone file takes the Missing placeholder,
+                // as a failed <video> did.
+                const failedVideoStills = ref(new Set())
+                const missingVideoFiles = ref(new Set())
+                const videoStillUrl = (msg, size = 400) => getVideoThumbUrl(msg, size)
+                const videoStillFailed = (msg) => failedVideoStills.value.has(getMediaUrl(msg))
+                const videoFileMissing = (msg) => missingVideoFiles.value.has(getMediaUrl(msg))
+                const failVideoStill = async (msg) => {
+                    const url = getMediaUrl(msg)
+                    if (!url || failedVideoStills.value.has(url)) return
+                    // Replaced, not mutated: a Set mutated in place is not a reactive read.
+                    failedVideoStills.value = new Set([...failedVideoStills.value, url])
+                    try {
+                        const res = await fetch(url, { headers: { Range: 'bytes=0-0' } })
+                        await res.body?.cancel()
+                        if (res.status === 404) {
+                            missingVideoFiles.value = new Set([...missingVideoFiles.value, url])
+                        }
+                    } catch (e) {
+                        // Offline or aborted: the still stays a play mark.
+                    }
+                }
+
                 // Image load handler for blur-up effect
                 const onImageLoad = (event) => {
                     event.target.setAttribute('data-loaded', '')
@@ -10907,6 +10969,10 @@
                     formatReactionEmoji,
                     getMediaUrl,
                     getVideoThumbUrl,
+                    videoStillUrl,
+                    videoStillFailed,
+                    videoFileMissing,
+                    failVideoStill,
                     getDocumentDisplayName,
                     isImageDocument,
                     handleImageError,

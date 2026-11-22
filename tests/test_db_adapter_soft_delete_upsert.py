@@ -1,4 +1,5 @@
 import asyncio
+import json
 from datetime import UTC, datetime
 
 import pytest
@@ -725,3 +726,360 @@ async def test_empty_extras_never_overwrite_archived_extras(sqlite_adapter):
     await sqlite_adapter.insert_message({"id": 6, "chat_id": 100, "date": date, "text": "x", "raw_data": {"grouped_id": 9}})
     await sqlite_adapter.insert_message({"id": 6, "chat_id": 100, "date": date, "text": "x", "raw_data": {}})
     assert "grouped_id" in ((await _get_message(sqlite_adapter, 6, 100)).raw_data or "")
+
+
+# --- Truncated Rich Text Editor reads (text_may_be_truncated) --------------------
+#
+# A Rich Text Editor tree Telegram delivered cut short (part=True) and that could
+# not be completed renders a PREFIX of the message's text. The writer flags such a
+# read with `text_may_be_truncated`; when the archived text starts with that
+# prefix, the read is the archived text cut short and must not overwrite it.
+
+
+@pytest.mark.asyncio
+async def test_update_message_text_truncated_prefix_is_a_noop(sqlite_adapter):
+    """A text that may be truncated and prefixes the archived text is that text cut
+    short: the edit is a no-op, the archive keeps its text and edit date, and no
+    version is recorded."""
+    archived_edit_date = datetime(2026, 6, 26, 12, 0)
+    await sqlite_adapter.insert_message(
+        {
+            "id": 60,
+            "chat_id": 300,
+            "date": datetime(2026, 6, 26, 11, 0),
+            "text": "Hello world, the whole rich text",
+            "edit_date": archived_edit_date,
+        }
+    )
+
+    outcome = await sqlite_adapter.update_message_text(
+        300,
+        60,
+        "Hello world",
+        datetime(2026, 6, 26, 12, 30),
+        text_may_be_truncated=True,
+    )
+
+    message = await _get_message(sqlite_adapter, 60, 300)
+    versions = await _get_versions(sqlite_adapter, 60, 300)
+    assert outcome == "noop"
+    assert message.text == "Hello world, the whole rich text"
+    assert message.edit_date == archived_edit_date
+    assert versions == []
+
+
+@pytest.mark.asyncio
+async def test_update_message_text_truncated_non_prefix_is_a_normal_edit(sqlite_adapter):
+    """A text that may be truncated but does NOT prefix the archived text is a real
+    edit: it replaces the text and records the superseded version."""
+    archived_text = "Hello world, the whole rich text"
+    await sqlite_adapter.insert_message(
+        {
+            "id": 61,
+            "chat_id": 300,
+            "date": datetime(2026, 6, 26, 11, 0),
+            "text": archived_text,
+            "edit_date": datetime(2026, 6, 26, 12, 0),
+        }
+    )
+
+    outcome = await sqlite_adapter.update_message_text(
+        300,
+        61,
+        "Something else entirely",
+        datetime(2026, 6, 26, 12, 30),
+        text_may_be_truncated=True,
+    )
+
+    message = await _get_message(sqlite_adapter, 61, 300)
+    versions = await _get_versions(sqlite_adapter, 61, 300)
+    assert outcome == "applied"
+    assert message.text == "Something else entirely"
+    assert message.edit_date == datetime(2026, 6, 26, 12, 30)
+    assert len(versions) == 1
+    assert versions[0].text == archived_text
+
+
+@pytest.mark.asyncio
+async def test_update_message_text_truncated_flag_on_unknown_message_is_not_found(sqlite_adapter):
+    """The truncation flag changes nothing for a message the archive does not hold."""
+    outcome = await sqlite_adapter.update_message_text(
+        300,
+        999,
+        "Hello world",
+        datetime(2026, 6, 26, 12, 30),
+        text_may_be_truncated=True,
+    )
+
+    assert outcome == "not_found"
+
+
+@pytest.mark.asyncio
+async def test_upsert_truncated_prefix_keeps_archived_text_edit_date_and_formatting(sqlite_adapter):
+    """A truncated read that prefixes the archived text must not overwrite it: the
+    archive keeps its text, its own edit date and its own (whole) formatting —
+    entities, rich_message and raw_text — and no version is recorded."""
+    archived_text = "Hello world, the whole rich text"
+    archived_edit_date = datetime(2026, 6, 26, 12, 0)
+    archived_raw = {
+        "entities": [
+            {"type": "bold", "offset": 0, "length": 5},
+            {"type": "italic", "offset": 6, "length": 5},
+        ],
+        "rich_message": {"blocks": [{"type": "text", "text": archived_text}]},
+        "raw_text": archived_text,
+    }
+    await sqlite_adapter.insert_message(
+        {
+            "id": 62,
+            "chat_id": 300,
+            "date": datetime(2026, 6, 26, 11, 0),
+            "text": archived_text,
+            "edit_date": archived_edit_date,
+            "raw_data": archived_raw,
+        }
+    )
+
+    # The re-read carries the partial tree Telegram delivered, plus its own extras.
+    await sqlite_adapter.insert_message(
+        {
+            "id": 62,
+            "chat_id": 300,
+            "date": datetime(2026, 6, 26, 11, 0),
+            "text": "Hello world",
+            "edit_date": datetime(2026, 6, 26, 12, 30),
+            "raw_data": {
+                "entities": [{"type": "bold", "offset": 0, "length": 5}],
+                "rich_message": {"blocks": [{"type": "text", "text": "Hello world"}]},
+                "grouped_id": 42,
+            },
+            "text_may_be_truncated": True,
+        }
+    )
+
+    message = await _get_message(sqlite_adapter, 62, 300)
+    versions = await _get_versions(sqlite_adapter, 62, 300)
+    raw = json.loads(message.raw_data)
+    assert message.text == archived_text
+    assert message.edit_date == archived_edit_date
+    # The partial tree must not replace the archived whole tree or its entities.
+    assert raw["rich_message"] == archived_raw["rich_message"]
+    assert raw["entities"] == archived_raw["entities"]
+    assert raw["raw_text"] == archived_text
+    assert versions == []
+
+
+@pytest.mark.asyncio
+async def test_upsert_truncated_flag_with_non_prefix_text_is_a_normal_edit(sqlite_adapter):
+    """The flag only protects a prefix: a truncated read whose text does not prefix
+    the archived text is a normal edit that replaces the text."""
+    archived_text = "Hello world, the whole rich text"
+    await sqlite_adapter.insert_message(
+        {
+            "id": 63,
+            "chat_id": 300,
+            "date": datetime(2026, 6, 26, 11, 0),
+            "text": archived_text,
+            "edit_date": datetime(2026, 6, 26, 12, 0),
+        }
+    )
+
+    await sqlite_adapter.insert_message(
+        {
+            "id": 63,
+            "chat_id": 300,
+            "date": datetime(2026, 6, 26, 11, 0),
+            "text": "Something else entirely",
+            "edit_date": datetime(2026, 6, 26, 12, 30),
+            "text_may_be_truncated": True,
+        }
+    )
+
+    message = await _get_message(sqlite_adapter, 63, 300)
+    versions = await _get_versions(sqlite_adapter, 63, 300)
+    assert message.text == "Something else entirely"
+    assert message.edit_date == datetime(2026, 6, 26, 12, 30)
+    assert len(versions) == 1
+    assert versions[0].text == archived_text
+
+
+@pytest.mark.asyncio
+async def test_upsert_without_truncation_flag_treats_a_shorter_text_as_a_real_edit(sqlite_adapter):
+    """Without the flag a shorter text is a genuine edit and replaces the archived
+    text (the truncation rule is opt-in, per read)."""
+    archived_text = "Hello world, the whole rich text"
+    await sqlite_adapter.insert_message(
+        {
+            "id": 64,
+            "chat_id": 300,
+            "date": datetime(2026, 6, 26, 11, 0),
+            "text": archived_text,
+            "edit_date": datetime(2026, 6, 26, 12, 0),
+        }
+    )
+
+    await sqlite_adapter.insert_message(
+        {
+            "id": 64,
+            "chat_id": 300,
+            "date": datetime(2026, 6, 26, 11, 0),
+            "text": "Hello world",
+            "edit_date": datetime(2026, 6, 26, 12, 30),
+        }
+    )
+
+    message = await _get_message(sqlite_adapter, 64, 300)
+    versions = await _get_versions(sqlite_adapter, 64, 300)
+    assert message.text == "Hello world"
+    assert message.edit_date == datetime(2026, 6, 26, 12, 30)
+    assert len(versions) == 1
+    assert versions[0].text == archived_text
+
+
+@pytest.mark.asyncio
+async def test_truncated_upsert_is_decided_again_against_the_row_under_the_lock(sqlite_adapter, monkeypatch):
+    """The rule is decided twice: once against the lock-free snapshot and once again
+    against the row under the lock. A stale snapshot must not decide it — the row
+    under the lock is the one that keeps the whole archived text."""
+    archived_text = "Hello world, the whole rich text"
+    archived_edit_date = datetime(2026, 6, 26, 12, 0)
+    archived_raw = {
+        "entities": [
+            {"type": "bold", "offset": 0, "length": 5},
+            {"type": "italic", "offset": 6, "length": 5},
+        ],
+        "rich_message": {"blocks": [{"type": "text", "text": archived_text}]},
+        "raw_text": archived_text,
+    }
+    await sqlite_adapter.insert_message(
+        {
+            "id": 65,
+            "chat_id": 300,
+            "date": datetime(2026, 6, 26, 11, 0),
+            "text": archived_text,
+            "edit_date": archived_edit_date,
+            "raw_data": archived_raw,
+        }
+    )
+
+    # A stale copy of the row: an older read whose text is something else entirely.
+    stale_row = Message(
+        id=65,
+        chat_id=300,
+        date=datetime(2026, 6, 26, 11, 0),
+        text="stale text from an older read",
+        edit_date=None,
+        raw_data="{}",
+    )
+
+    async def _stale_snapshot(*_args):
+        return stale_row
+
+    monkeypatch.setattr(sqlite_adapter, "_load_message_snapshot", _stale_snapshot)
+
+    await sqlite_adapter.insert_message(
+        {
+            "id": 65,
+            "chat_id": 300,
+            "date": datetime(2026, 6, 26, 11, 0),
+            "text": "Hello world",
+            "edit_date": datetime(2026, 6, 26, 12, 30),
+            "raw_data": {
+                "entities": [{"type": "bold", "offset": 0, "length": 5}],
+                "rich_message": {"blocks": [{"type": "text", "text": "Hello world"}]},
+            },
+            "text_may_be_truncated": True,
+        }
+    )
+
+    message = await _get_message(sqlite_adapter, 65, 300)
+    versions = await _get_versions(sqlite_adapter, 65, 300)
+    raw = json.loads(message.raw_data)
+    assert message.text == archived_text
+    assert message.edit_date == archived_edit_date
+    assert raw["rich_message"] == archived_raw["rich_message"]
+    assert raw["entities"] == archived_raw["entities"]
+    assert versions == []
+
+
+@pytest.mark.asyncio
+async def test_upsert_truncated_read_never_fills_formatting_the_archive_lacks(sqlite_adapter):
+    """A row archived without a block tree keeps its text and does not take the
+    partial tree's formatting: a key the archive lacks is not filled from it."""
+    await sqlite_adapter.insert_message(
+        {
+            "id": 66,
+            "chat_id": 300,
+            "date": datetime(2026, 6, 26, 11, 0),
+            "text": "Hello world",
+        }
+    )
+
+    await sqlite_adapter.insert_message(
+        {
+            "id": 66,
+            "chat_id": 300,
+            "date": datetime(2026, 6, 26, 11, 0),
+            "text": "Hello",
+            "edit_date": datetime(2026, 6, 26, 12, 30),
+            "raw_data": {
+                "entities": [{"type": "bold", "offset": 0, "length": 5}],
+                "rich_message": {"blocks": [{"type": "text", "text": "Hello"}], "part": True},
+            },
+            "text_may_be_truncated": True,
+        }
+    )
+
+    message = await _get_message(sqlite_adapter, 66, 300)
+    raw = json.loads(message.raw_data)
+    assert message.text == "Hello world"
+    assert "rich_message" not in raw
+    assert "entities" not in raw
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "edit_date",
+    [
+        datetime(2026, 6, 26, 12, 0),
+        datetime(2026, 6, 26, 12, 30),
+        datetime(2026, 6, 26, 11, 30),
+        None,
+    ],
+    ids=["same edit", "newer edit", "older edit", "no edit date"],
+)
+async def test_upsert_truncated_read_keeps_the_archived_row_whatever_edit_it_carries(sqlite_adapter, edit_date):
+    """A re-read whose tree is still cut short keeps the archived text, edit date
+    and formatting whatever edit date the read carries, and records no version."""
+    archived_text = "Hello world, the whole rich text"
+    archived_edit_date = datetime(2026, 6, 26, 12, 0)
+    await sqlite_adapter.insert_message(
+        {
+            "id": 67,
+            "chat_id": 300,
+            "date": datetime(2026, 6, 26, 11, 0),
+            "text": archived_text,
+            "edit_date": archived_edit_date,
+            "raw_data": {"rich_message": {"blocks": [{"type": "text", "text": archived_text}]}},
+        }
+    )
+
+    await sqlite_adapter.insert_message(
+        {
+            "id": 67,
+            "chat_id": 300,
+            "date": datetime(2026, 6, 26, 11, 0),
+            "text": "Hello world",
+            "edit_date": edit_date,
+            "raw_data": {"rich_message": {"blocks": [{"type": "text", "text": "Hello world"}], "part": True}},
+            "text_may_be_truncated": True,
+        }
+    )
+
+    message = await _get_message(sqlite_adapter, 67, 300)
+    versions = await _get_versions(sqlite_adapter, 67, 300)
+    raw = json.loads(message.raw_data)
+    assert message.text == archived_text
+    assert message.edit_date == archived_edit_date
+    assert raw["rich_message"] == {"blocks": [{"type": "text", "text": archived_text}]}
+    assert versions == []
