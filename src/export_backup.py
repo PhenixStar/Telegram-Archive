@@ -10,7 +10,12 @@ import argparse
 import asyncio
 import json
 import logging
-from datetime import datetime
+import os
+import re
+import secrets
+import sys
+from collections.abc import AsyncIterator
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from .config import Config, setup_logging
@@ -171,6 +176,175 @@ class BackupExporter:
     async def close(self):
         """Close database connection."""
         await close_database()
+
+
+class ExportArgumentError(ValueError):
+    """A refused ``export-chat`` argument; the text is printed and the command exits 2."""
+
+
+def _parse_chat_export_bound(value: str, flag: str, *, end_of_day: bool) -> datetime:
+    """An ``export-chat`` date bound as the viewer's export takes it: naive, inclusive.
+
+    ISO 8601; an offset is dropped, as the viewer's ``date_from``/``date_to``
+    drop it. A bare date given as ``--to`` means the whole of that day, as the
+    viewer's export dialog sends it.
+    """
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        raise ExportArgumentError(f"Invalid {flag} date. Use ISO 8601.") from None
+    if parsed.tzinfo:
+        parsed = parsed.replace(tzinfo=None)
+    if end_of_day and len(value) == 10:
+        parsed += timedelta(days=1, microseconds=-1)
+    return parsed
+
+
+def parse_chat_export_window(from_date: str | None, to_date: str | None, changed_since: str | None):
+    """The window of an ``export-chat`` run (``export_html.ExportWindow``), or ExportArgumentError."""
+    from .export_html import ExportWindow
+
+    parsed_from = _parse_chat_export_bound(from_date, "--from", end_of_day=False) if from_date else None
+    parsed_to = _parse_chat_export_bound(to_date, "--to", end_of_day=True) if to_date else None
+    if parsed_from is not None and parsed_to is not None and parsed_from > parsed_to:
+        raise ExportArgumentError("--from must be before --to")
+    try:
+        parsed_changed_since = parse_utc_timestamp(changed_since) if changed_since is not None else None
+    except ValueError:
+        raise ExportArgumentError("Invalid --changed-since timestamp. Use ISO 8601.") from None
+    return ExportWindow(from_date, to_date, parsed_from, parsed_to, parsed_changed_since)
+
+
+async def find_export_chats(db: DatabaseAdapter, chat: str) -> list[dict]:
+    """The chat rows ``--chat`` names: ``@username`` (any case), else a chat id (marked format)."""
+    if chat.startswith("@"):
+        username = chat[1:].lower()
+        if not username:
+            return []
+        rows = await db.get_all_chats(search=username)
+        ids = [row["id"] for row in rows if (row.get("username") or "").lower() == username]
+        found = [await db.get_chat_by_id(chat_id) for chat_id in ids]
+        return [row for row in found if row]
+    if re.fullmatch(r"-?[0-9]{1,20}", chat):
+        row = await db.get_chat_by_id(int(chat))
+        return [row] if row else []
+    return []
+
+
+async def _write_atomically(path: Path, pieces: AsyncIterator[bytes], *, force: bool) -> bool:
+    """Write ``pieces`` beside ``path``, then move the file into place. False when ``path`` appeared meanwhile.
+
+    A failed or killed run never leaves a half-written file under the final
+    name, and never loses the file ``force`` replaces. Without ``force`` an
+    existing file is never overwritten, even one created during the run.
+    """
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(4)}.part")
+    # 0o666 under the umask: the mode a plain open() would give the file.
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o666)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            async for piece in pieces:
+                handle.write(piece)
+        if force:
+            os.replace(tmp, path)
+            return True
+        try:
+            os.link(tmp, path)  # fails when the path exists: never overwrite
+        except FileExistsError:
+            return False
+        except OSError:
+            # A filesystem without hard links: claim the name atomically, so the
+            # replace only ever overwrites the empty placeholder this run created.
+            try:
+                os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666))
+            except FileExistsError:
+                return False
+            os.replace(tmp, path)
+        return True
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+async def export_chat_to_file(db: DatabaseAdapter, args, *, media_root: Path | None, tz) -> int:
+    """``export-chat``: write one chat as the viewer's JSON or HTML export does. Returns the exit code.
+
+    0 when written, 2 for a refused argument (bad option, ambiguous chat,
+    existing output without ``--force``), 1 when the chat is not found.
+    """
+    from . import __version__, export_html
+
+    try:
+        options = None
+        if args.export_format == "html":
+            options = export_html.parse_html_options(args.media, args.max_file_mb, "false" if args.no_players else None)
+        elif args.media is not None or args.max_file_mb is not None or args.no_players:
+            raise ExportArgumentError("--media, --max-file-mb and --no-players apply to --format html only")
+        window = parse_chat_export_window(args.from_date, args.to_date, args.changed_since)
+    except ValueError as e:
+        print(f"Export refused: {e}", file=sys.stderr)
+        return 2
+    if args.output == "-" and options is not None:
+        print("Export refused: --output - writes JSON only; give a file name for --format html", file=sys.stderr)
+        return 2
+
+    matches = await find_export_chats(db, args.chat)
+    if not matches:
+        print("Chat not found.", file=sys.stderr)
+        return 1
+    if len(matches) > 1:
+        print("Export refused: more than one chat holds that username; pass the chat id.", file=sys.stderr)
+        return 2
+    chat = matches[0]
+
+    if options is None:
+        pieces = (piece.encode("utf-8") async for piece in export_html.iter_chat_json(db, chat, window))
+    else:
+        pieces = export_html.iter_chat_html_zip(
+            db, chat, options, window, media_root=media_root, tz=tz, version=__version__
+        )
+
+    if args.output == "-":
+        async for piece in pieces:
+            sys.stdout.buffer.write(piece)
+        sys.stdout.buffer.flush()
+        return 0
+
+    _chat_name, safe_name = export_html.export_names(chat)
+    extension = "zip" if options is not None else "json"
+    path = Path(args.output) if args.output else Path.cwd() / f"{safe_name}_export.{extension}"
+    refused = f"Export refused: {path} exists; pass --force to replace it."
+    if not args.force and os.path.lexists(path):
+        print(refused, file=sys.stderr)
+        return 2
+    if not await _write_atomically(path, pieces, force=args.force):
+        print(refused, file=sys.stderr)
+        return 2
+    print(f"Exported to {path}", file=sys.stderr)
+    return 0
+
+
+async def run_export_chat(args) -> int:
+    """Run ``export-chat`` against the configured archive. 1 when the export fails."""
+    from .export_html import export_timezone
+
+    try:
+        config = Config()
+        setup_logging(config)
+        media_root = Path(config.media_path).resolve() if os.path.exists(config.media_path) else None
+        await init_database()
+        from .db import get_adapter
+
+        db = await get_adapter()
+        try:
+            return await export_chat_to_file(
+                db, args, media_root=media_root, tz=export_timezone(config.viewer_timezone)
+            )
+        finally:
+            await close_database()
+    except Exception as e:
+        # The type only: a driver or filesystem error can quote a path or a row.
+        print(f"Export failed: {type(e).__name__}", file=sys.stderr)
+        return 1
 
 
 async def async_main():

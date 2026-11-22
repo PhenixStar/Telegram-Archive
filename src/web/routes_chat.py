@@ -5,12 +5,14 @@ import io
 import json
 import time
 from datetime import datetime, timedelta
+from typing import Annotated
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
+from .. import __version__, export_html
 from ..db.adapter_changes import parse_utc_timestamp
 from ..db.adapter_sync import (
     PER_CHAT_MEDIA_BYTES_KEY,
@@ -787,15 +789,19 @@ async def get_message_dates(
 @router.get("/api/chats/{chat_id}/export")
 async def export_chat(
     chat_id: int,
-    format: str = Query("json", description="Export format: json or csv"),
+    format: str = Query("json", description="Export format: json, csv or html"),
     date_from: str | None = Query(None, description="Only messages on/after this date (ISO 8601)"),
     date_to: str | None = Query(None, description="Only messages on/before this date (ISO 8601)"),
     changed_since: str | None = Query(
         None, description="Only messages whose archive record changed at/after this time (ISO 8601, naive = UTC)"
     ),
+    # Annotated, so a direct call (the tests make them) gets plain defaults, not Query objects.
+    media: Annotated[str | None, Query(description="HTML only: media kinds to copy, comma separated")] = None,
+    max_file_mb: Annotated[str | None, Query(description="HTML only: per-file limit in MB (1-3900)")] = None,
+    players: Annotated[str | None, Query(description="HTML only: true (default) or false")] = None,
     user: UserContext = Depends(require_auth),
 ):
-    """Export chat history to JSON or CSV, optionally windowed by date or change time.
+    """Export chat history to JSON, CSV or an offline HTML ZIP, optionally windowed by date or change time.
 
     ``date_from``/``date_to`` are both inclusive, matching the same params on
     ``GET .../messages`` — one date-range contract for the whole chat-history
@@ -809,11 +815,26 @@ async def export_chat(
     earlier text and media, oldest first, whatever the version's date), read
     in one snapshot. The flat ``message_versions`` list of the JSON file stays
     for readers of it, filtered by each version's own date in the window.
+
+    ``format=html`` answers a ZIP of HTML pages that open offline
+    (``export_html``), streamed as it is written. ``media`` names the media
+    kinds it copies (none when absent), ``max_file_mb`` the per-file limit (1
+    to 3900, default 50; a larger file is drawn as a card saying so) and
+    ``players`` whether audio and video play inside the page. Those three
+    are refused with JSON and CSV, which keep exactly their old path.
     """
     if user.no_download:
         raise HTTPException(status_code=403, detail="Downloads disabled for this account")
-    if format not in ("json", "csv"):
-        raise HTTPException(status_code=400, detail="Invalid format. Use 'json' or 'csv'")
+    if format not in ("json", "csv", "html"):
+        raise HTTPException(status_code=400, detail="Invalid format. Use 'json', 'csv' or 'html'")
+    html_options = None
+    if format == "html":
+        try:
+            html_options = export_html.parse_html_options(media, max_file_mb, players)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from None
+    elif media is not None or max_file_mb is not None or players is not None:
+        raise HTTPException(status_code=400, detail="media, max_file_mb and players apply to format=html only")
     user_chat_ids = get_user_chat_ids(user)
     if user_chat_ids is not None and chat_id not in user_chat_ids:
         raise HTTPException(status_code=403, detail="Access denied")
@@ -827,17 +848,13 @@ async def export_chat(
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid changed_since timestamp. Use ISO 8601.") from None
 
-    def _version_in_window(version: dict) -> bool:
-        # iter_message_versions_for_export is out of this lane's scope (owned
-        # by another change in adapter_messages.py), so the window is applied
-        # here instead of threading date params through that generator — same
-        # observable result, no changes to a function this lane does not own.
-        v_date = version.get("date")
-        if parsed_date_from is not None and (v_date is None or v_date < parsed_date_from):
-            return False
-        if parsed_date_to is not None and (v_date is None or v_date > parsed_date_to):
-            return False
-        return True
+    window = export_html.ExportWindow(
+        date_from_text=date_from,
+        date_to_text=date_to,
+        date_from=parsed_date_from,
+        date_to=parsed_date_to,
+        changed_since=parsed_changed_since,
+    )
 
     def _export_messages(with_file: bool = False):
         return deps.db.iter_messages_for_export_with_history(
@@ -853,8 +870,10 @@ async def export_chat(
         if not chat:
             raise HTTPException(status_code=404, detail="Chat not found")
 
-        chat_name = chat.get("title") or chat.get("username") or str(chat_id)
-        safe_name = "".join(c for c in chat_name if c.isalnum() or c in (" ", "-", "_")).strip()
+        _chat_name, safe_name = export_html.export_names(chat)
+
+        if html_options is not None:
+            return _html_export_response(chat, safe_name, html_options, window)
 
         if format == "csv":
             filename = f"{safe_name}_export.csv"
@@ -915,53 +934,12 @@ async def export_chat(
                 headers={"Content-Disposition": f"attachment; filename*=UTF-8''{encoded_filename}"},
             )
 
-        # Default: JSON export
+        # Default: JSON export (export_html.iter_chat_json, shared with export-chat)
         filename = f"{safe_name}_export.json"
-
-        chat_metadata = {key: chat.get(key) for key in ("id", "type", "title", "username")}
-
-        async def iter_json():
-            yield "{\n"
-            yield f'  "chat": {json.dumps(chat_metadata, ensure_ascii=False, default=str)},\n'
-            if date_from or date_to or parsed_changed_since:
-                # Record what this file contains — a windowed export must not
-                # masquerade as the full history.
-                window = {"date_from": date_from, "date_to": date_to}
-                if parsed_changed_since:
-                    window["changed_since"] = parsed_changed_since.isoformat()
-                yield f'  "filters": {json.dumps(window, ensure_ascii=False)},\n'
-            yield '  "messages": [\n'
-            first = True
-            # With changed_since, the flat list below keeps only versions of the
-            # exported messages; only ids that have versions are remembered.
-            ids_with_versions: set[int] = set()
-            async for msg in _export_messages():
-                if msg["versions"]:
-                    ids_with_versions.add(msg["id"])
-                if not first:
-                    yield ",\n"
-                first = False
-                yield "    " + json.dumps(msg, ensure_ascii=False, default=str)
-            yield "\n  ],\n"
-            # Stream versions like messages: a chat's edit history can be large,
-            # so it must never be materialized into a single list/dumps here.
-            yield '  "message_versions": [\n'
-            first_version = True
-            async for version in deps.db.iter_message_versions_for_export(chat_id):
-                if not _version_in_window(version):
-                    continue
-                if parsed_changed_since is not None and version.get("message_id") not in ids_with_versions:
-                    continue
-                if not first_version:
-                    yield ",\n"
-                first_version = False
-                yield "    " + json.dumps(version, ensure_ascii=False, default=str)
-            yield "\n  ]\n"
-            yield "}"
 
         encoded_filename = quote(filename)
         return StreamingResponse(
-            iter_json(),
+            export_html.iter_chat_json(deps.db, chat, window),
             media_type="application/json; charset=utf-8",
             headers={"Content-Disposition": f"attachment; filename*=UTF-8''{encoded_filename}"},
         )
@@ -970,6 +948,42 @@ async def export_chat(
     except Exception as e:
         logger.error(f"Error exporting chat: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="Internal server error")
+
+
+def _html_export_response(
+    chat: dict, safe_name: str, options: export_html.HtmlExportOptions, window: export_html.ExportWindow
+) -> StreamingResponse:
+    """The HTML export: a streamed ZIP, always an attachment, never an HTML document on this origin."""
+    pieces = export_html.iter_chat_html_zip(
+        deps.db,
+        chat,
+        options,
+        window,
+        media_root=deps._media_root,
+        tz=export_html.export_timezone(deps.config.viewer_timezone),
+        version=__version__,
+    )
+
+    async def stream():
+        try:
+            async for piece in pieces:
+                yield piece
+        except Exception as e:
+            # The response is already under way: ending it here leaves a ZIP
+            # with no central directory, which every unzip refuses, rather
+            # than one that opens with a quietly short file.
+            logger.error(f"Error exporting chat as HTML: {type(e).__name__}")
+            raise
+
+    encoded_filename = quote(f"{safe_name}_export.zip")
+    return StreamingResponse(
+        stream(),
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{encoded_filename}",
+            "Cache-Control": "private, no-store",
+        },
+    )
 
 
 @router.get("/api/chats/{chat_id}/boundary")

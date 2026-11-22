@@ -2058,6 +2058,9 @@
                                     <button @click="exportChat('csv'); showExportMenu = false" class="relative z-50 w-full text-left px-3 py-1.5 text-xs text-white hover:bg-white/10">
                                         <i class="fas fa-table w-4 text-center"></i> Export CSV
                                     </button>
+                                    <button @click="openExportRangeModal('html'); showExportMenu = false" class="relative z-50 w-full text-left px-3 py-1.5 text-xs text-white hover:bg-white/10">
+                                        <i class="fas fa-globe w-4 text-center"></i> Export HTML (offline)…
+                                    </button>
                                     <button @click="openExportRangeModal('json'); showExportMenu = false" class="relative z-50 w-full text-left px-3 py-1.5 text-xs text-white hover:bg-white/10">
                                         <i class="fas fa-calendar-days w-4 text-center"></i> Custom range…
                                     </button>
@@ -3142,6 +3145,9 @@
                         <button @click="exportChat('csv'); showExportMenu = false" class="relative z-50 w-full text-left px-3 py-1.5 text-xs text-white hover:bg-white/10">
                             <i class="fas fa-table w-4 text-center"></i> CSV
                         </button>
+                        <button @click="openExportRangeModal('html'); showExportMenu = false" class="relative z-50 w-full text-left px-3 py-1.5 text-xs text-white hover:bg-white/10">
+                            <i class="fas fa-globe w-4 text-center"></i> HTML (offline)…
+                        </button>
                         <button @click="openExportRangeModal('json'); showExportMenu = false" class="relative z-50 w-full text-left px-3 py-1.5 text-xs text-white hover:bg-white/10">
                             <i class="fas fa-calendar-days w-4 text-center"></i> Custom range…
                         </button>
@@ -3786,7 +3792,7 @@
             <section role="dialog" aria-modal="true" aria-labelledby="export-range-modal-title"
                 class="my-auto bg-tg-sidebar rounded-2xl shadow-2xl p-6 w-full max-w-md border border-gray-700">
                 <div class="flex items-center justify-between mb-4">
-                    <h3 id="export-range-modal-title" class="text-xl font-bold text-white">Export with date range</h3>
+                    <h3 id="export-range-modal-title" class="text-xl font-bold text-white">Export chat</h3>
                     <button type="button" @click="showExportRangeModal = false" aria-label="Close export dialog"
                         class="text-gray-400 hover:text-white transition p-1 focus:outline-none focus:ring-2 focus:ring-blue-400 rounded">
                         <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -3803,7 +3809,35 @@
                         <button type="button" @click="exportRangeFormat = 'csv'"
                             :class="exportRangeFormat === 'csv' ? 'bg-blue-600 text-white' : 'bg-gray-900 text-tg-muted'"
                             class="flex-1 rounded-lg px-3 py-2 text-sm transition-colors">CSV</button>
+                        <button type="button" @click="exportRangeFormat = 'html'"
+                            :class="exportRangeFormat === 'html' ? 'bg-blue-600 text-white' : 'bg-gray-900 text-tg-muted'"
+                            class="flex-1 rounded-lg px-3 py-2 text-sm transition-colors">HTML (offline)</button>
                     </div>
+                    <p v-if="exportRangeFormat === 'html'" class="mt-2 text-xs text-tg-muted">A ZIP of pages that open in any browser, offline, with the media you pick.</p>
+                </div>
+                <!-- HTML only: the media kinds to copy into the ZIP (files start off, they hold
+                     the bulk), a per-file size limit and players or link cards. With no kind
+                     ticked the pages carry text only, so the limit and the switch are idle. -->
+                <div v-if="exportRangeFormat === 'html'" class="mb-4">
+                    <span class="text-xs text-tg-muted" id="export-media-label">Media</span>
+                    <div role="group" aria-labelledby="export-media-label" class="mt-1 grid grid-cols-2 gap-x-3 gap-y-1">
+                        <label v-for="kind in EXPORT_MEDIA_KINDS" :key="kind.value" class="flex items-center gap-2 text-sm text-white">
+                            <input type="checkbox" v-model="exportMedia[kind.value]" class="rounded" /> {{ kind.label }}
+                        </label>
+                    </div>
+                    <label class="mt-3 flex items-center gap-2 text-sm text-white">
+                        <span class="flex-1">Skip files larger than</span>
+                        <input v-model.number="exportMaxFileMb" type="number" inputmode="numeric" min="1" max="3900" step="1"
+                            aria-label="Skip files larger than, in MB" :disabled="!exportMediaSelected"
+                            :aria-invalid="exportSizeInvalid ? 'true' : null"
+                            class="w-24 bg-gray-900 text-white text-right rounded-lg px-2 py-1 focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:opacity-50">
+                        <span class="text-tg-muted">MB</span>
+                    </label>
+                    <label class="mt-2 flex items-center gap-2 text-sm text-white">
+                        <input type="checkbox" v-model="exportPlayers" :disabled="!exportMediaSelected" class="rounded" />
+                        Play audio and video inside the page
+                    </label>
+                    <p v-if="exportSizeInvalid" role="alert" class="mt-2 text-xs text-red-400">The size limit is a whole number of MB from 1 to 3900.</p>
                 </div>
                 <div class="mb-4 grid grid-cols-2 gap-3">
                     <label class="block">
@@ -3823,8 +3857,8 @@
                         class="px-4 py-2 bg-gray-700 hover:bg-gray-600 text-white rounded-lg transition">
                         Cancel
                     </button>
-                    <button @click="runRangeExport"
-                        class="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg transition">
+                    <button @click="runRangeExport" :disabled="exportSizeInvalid"
+                        class="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-lg transition disabled:opacity-50">
                         Export
                     </button>
                 </div>
@@ -9253,6 +9287,28 @@
                 const exportFromDate = ref('')
                 const exportToDate = ref('')
 
+                // HTML (offline): the media kinds to copy, as the API's media= values;
+                // files start off because they hold the bulk of a chat's size.
+                const EXPORT_MEDIA_KINDS = [
+                    { value: 'photo', label: 'Photos', on: true },
+                    { value: 'video', label: 'Videos', on: true },
+                    { value: 'voice', label: 'Voice messages', on: true },
+                    { value: 'video_note', label: 'Video messages', on: true },
+                    { value: 'gif', label: 'GIFs', on: true },
+                    { value: 'sticker', label: 'Stickers', on: true },
+                    { value: 'file', label: 'Files', on: false },
+                ]
+                const exportMedia = ref(Object.fromEntries(EXPORT_MEDIA_KINDS.map(k => [k.value, k.on])))
+                const exportMaxFileMb = ref(50)
+                const exportPlayers = ref(true)
+                const exportMediaSelected = computed(() => EXPORT_MEDIA_KINDS.some(k => exportMedia.value[k.value]))
+                // Checked only where it is sent: HTML with at least one kind ticked.
+                const exportSizeInvalid = computed(() => {
+                    if (exportRangeFormat.value !== 'html' || !exportMediaSelected.value) return false
+                    const mb = exportMaxFileMb.value
+                    return !(Number.isInteger(mb) && mb >= 1 && mb <= 3900)
+                })
+
                 const openExportRangeModal = (format = 'json') => {
                     if (!selectedChat.value) return
                     exportRangeFormat.value = format
@@ -9260,8 +9316,17 @@
                 }
 
                 const runRangeExport = () => {
-                    if (!selectedChat.value) return
+                    if (!selectedChat.value || exportSizeInvalid.value) return
                     const params = new URLSearchParams({ format: exportRangeFormat.value })
+                    if (exportRangeFormat.value === 'html') {
+                        // No media= means text only, so the size and player options go only with a kind.
+                        const media = EXPORT_MEDIA_KINDS.filter(k => exportMedia.value[k.value]).map(k => k.value)
+                        if (media.length) {
+                            params.set('media', media.join(','))
+                            params.set('max_file_mb', String(exportMaxFileMb.value))
+                            params.set('players', exportPlayers.value ? 'true' : 'false')
+                        }
+                    }
                     // Same day-inclusive convention as the advanced message search's
                     // date filter (search bar): a bare <input type="date"> value is
                     // widened to the start/end of that local day before it reaches
@@ -13287,6 +13352,12 @@
                     exportChat,
                     showExportRangeModal,
                     exportRangeFormat,
+                    EXPORT_MEDIA_KINDS,
+                    exportMedia,
+                    exportMaxFileMb,
+                    exportPlayers,
+                    exportMediaSelected,
+                    exportSizeInvalid,
                     exportFromDate,
                     exportToDate,
                     openExportRangeModal,
