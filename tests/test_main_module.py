@@ -280,6 +280,17 @@ class TestMainFunction(unittest.TestCase):
 class TestRunAuth(unittest.TestCase):
     """Tests for run_auth wrapper function."""
 
+    def test_auth_qr_flag_defaults_off_and_is_forwarded(self):
+        from src.__main__ import create_parser, run_auth
+
+        parser = create_parser()
+        self.assertFalse(parser.parse_args(["auth"]).qr)
+        args = parser.parse_args(["auth", "--qr"])
+        self.assertTrue(args.qr)
+        with patch("src.setup_auth.main", return_value=0) as mock_auth_main:
+            run_auth(args)
+        mock_auth_main.assert_called_once_with(qr=True)
+
     def test_run_auth_calls_setup_auth_main(self):
         """run_auth calls setup_auth.main and returns its result."""
         from src.__main__ import run_auth

@@ -23,6 +23,7 @@ GETTING STARTED:
 
   1. First time setup (authenticate with Telegram):
      telegram-archive auth
+     telegram-archive auth --qr      # When the code never arrives
 
   2. Run backup:
      telegram-archive backup       # One-time manual backup
@@ -77,6 +78,11 @@ For more information, visit: https://github.com/GeiserX/Telegram-Archive
         "auth",
         help="Authenticate with Telegram (interactive)",
         description="Set up Telegram authentication. Creates a session file for future use.",
+    )
+    auth_parser.add_argument(
+        "--qr",
+        action="store_true",
+        help="Log in by scanning a QR code from a Telegram app that is already logged in, instead of typing a code",
     )
 
     # Backup command
@@ -300,7 +306,7 @@ def run_auth(args) -> int:
     """Run authentication setup."""
     from .setup_auth import main as auth_main
 
-    return auth_main()
+    return auth_main(qr=getattr(args, "qr", False))
 
 
 def run_backup(args) -> int:

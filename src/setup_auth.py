@@ -4,12 +4,31 @@ Run this script once to authenticate and save the session file.
 """
 
 import asyncio
+import getpass
 import logging
 import os
+import re
 import sqlite3
 import sys
+from datetime import UTC, datetime
 
 from telethon import TelegramClient
+from telethon.errors import SessionPasswordNeededError
+from telethon.tl import functions, types
+
+# Each QR login token lives about 30 seconds, so this waits about 5 minutes
+# for the scan before giving up.
+QR_LOGIN_MAX_TOKENS = 10
+
+# Seconds to keep waiting past a token's expiry. A scan confirmed in the
+# token's last moment still reaches wait(), which then handles the success,
+# DC migration and 2FA replies itself. It also keeps a local clock that runs
+# ahead from timing out at once and burning every token.
+QR_LOGIN_GRACE_SECONDS = 5
+
+
+class QRLoginExpiredError(Exception):
+    """Every QR token expired without a scan: an expected outcome, not a crash."""
 
 
 def _print_permission_error_help():
@@ -33,8 +52,123 @@ def _print_permission_error_help():
 logger = logging.getLogger(__name__)
 
 
-async def setup_authentication():
-    """Interactive authentication setup."""
+def _same_phone_number(left: str | None, right: str | None) -> bool:
+    """True when two phone numbers have the same digits, whatever their formatting."""
+    left_digits = re.sub(r"\D", "", left or "")
+    right_digits = re.sub(r"\D", "", right or "")
+    return bool(left_digits) and left_digits == right_digits
+
+
+def _print_qr(url: str) -> None:
+    """Draw ``url`` as a QR code on stdout, then the URL itself.
+
+    ``tty=True`` makes qrcode print fixed white-on-black ANSI colours, so the
+    code scans whatever the terminal theme; it raises when stdout is not a
+    terminal, hence ``isatty()``.
+    """
+    import qrcode  # imported here so the code path stays importable without the package
+
+    # A 4-module quiet zone is what the QR spec asks for; phones fail to
+    # scan when terminal text sits right against the code.
+    qr = qrcode.QRCode(border=4)
+    qr.add_data(url)
+    qr.make()
+    qr.print_ascii(tty=sys.stdout.isatty(), invert=True)
+    # The URL is a one-shot login token that expires in about 30 seconds. It
+    # is the fallback for terminals that mangle the block characters.
+    print(f"\nOr open this link on the phone that is logged in: {url}")
+
+
+def _print_2fa_header() -> None:
+    print("\n" + "=" * 60)
+    print("Two-factor authentication is enabled on your account.")
+    print("=" * 60)
+
+
+async def _finish_late_qr_login(client, resp) -> bool:
+    """Complete a login that a fresh token request reports; True when done.
+
+    When the previous token was scanned just after wait() gave up, the next
+    token request answers with the login itself instead of a new token.
+    recreate() stores that reply without looking at it, so this does what
+    QRLogin.wait() does with it: import the token on the account's DC when
+    Telegram says to migrate, then finish the login. A 2FA account raises
+    SessionPasswordNeededError here or in recreate(), and the caller asks for
+    the password.
+    """
+    if isinstance(resp, types.auth.LoginTokenMigrateTo):
+        await client._switch_dc(resp.dc_id)
+        resp = await client(functions.auth.ImportLoginTokenRequest(resp.token))
+    if isinstance(resp, types.auth.LoginTokenSuccess):
+        await client._on_login(resp.authorization.user)
+        logger.info("Authentication successful!")
+        return True
+    return False
+
+
+async def _qr_login(client) -> None:
+    """Log the client in by QR scan; returns once Telegram reports the login.
+
+    Raises on failure so the caller's existing exception handling applies.
+    Nothing here logs the phone, the user or the token.
+    """
+    print("\n" + "=" * 60)
+    print("Scan this QR code with a Telegram app that is already logged in")
+    print("to this account: Settings > Devices > Link Desktop Device.")
+    print("The code refreshes by itself when it expires.")
+    print("=" * 60)
+
+    qr = await client.qr_login()
+    for attempt in range(QR_LOGIN_MAX_TOKENS):
+        try:
+            # Inside the try: if the previous token was accepted just after
+            # the wait gave up, this request is the one that raises
+            # SessionPasswordNeededError on a 2FA account.
+            if attempt:
+                await qr.recreate()
+                if await _finish_late_qr_login(client, qr._resp):
+                    return
+            _print_qr(qr.url)
+            left = (qr.expires - datetime.now(UTC)).total_seconds()
+            await qr.wait(timeout=max(left, 0) + QR_LOGIN_GRACE_SECONDS)
+            logger.info("Authentication successful!")
+            return
+        except TimeoutError:
+            continue
+        except SessionPasswordNeededError:
+            _print_2fa_header()
+            password = getpass.getpass("Enter your 2FA password: ")
+            await client.sign_in(password=password)
+            logger.info("Authentication successful with 2FA!")
+            return
+    raise QRLoginExpiredError(
+        f"The QR code expired {QR_LOGIN_MAX_TOKENS} times without being scanned. "
+        "Run the login again when the phone is ready."
+    )
+
+
+async def _qr_login_or_report(client) -> bool:
+    """Run the QR login; on expiry log one plain line and disconnect."""
+    try:
+        await _qr_login(client)
+    except QRLoginExpiredError as e:
+        logger.error(str(e))
+        await client.disconnect()
+        return False
+    except BaseException:
+        # Any other failure propagates to setup_authentication's handlers;
+        # close the connection first so it does not outlive the login.
+        await client.disconnect()
+        raise
+    return True
+
+
+async def setup_authentication(qr: bool = False):
+    """Interactive authentication setup.
+
+    With ``qr`` the login is a QR scan and no code is requested; typing ``qr``
+    at the code prompt switches to the same flow.
+    """
     try:
         # Load configuration
         from .config import Config, setup_logging
@@ -62,40 +196,64 @@ async def setup_authentication():
         logger.info("Connecting to Telegram...")
         await client.connect()
 
+        logged_in_by_qr = False
         if not await client.is_user_authorized():
             logger.info("Not authorized yet. Starting authentication process...")
 
-            # Send code request
-            await client.send_code_request(config.phone)
-            print("\n" + "=" * 60)
-            print("A verification code has been sent to your Telegram app.")
-            print("Please check your Telegram and enter the code below.")
-            print("=" * 60)
+            if qr:
+                if not await _qr_login_or_report(client):
+                    return False
+                logged_in_by_qr = True
+            else:
+                # Send code request
+                await client.send_code_request(config.phone)
+                print("\n" + "=" * 60)
+                print("A verification code has been sent to your Telegram app.")
+                print("Please check your Telegram and enter the code below.")
+                print("If no code arrives, type qr to log in with a QR code instead.")
+                print("=" * 60)
 
-            # Get code from user
-            code = input("Enter verification code: ").strip()
+                # Get code from user
+                code = input("Enter verification code (or qr): ").strip()
 
-            try:
-                # Sign in with code
-                await client.sign_in(config.phone, code)
-                logger.info("Authentication successful!")
-
-            except Exception as e:
-                # If code is wrong or 2FA is enabled
-                if "Two-steps verification" in str(e) or "password" in str(e).lower():
-                    print("\n" + "=" * 60)
-                    print("Two-factor authentication is enabled on your account.")
-                    print("=" * 60)
-                    password = input("Enter your 2FA password: ").strip()
-                    await client.sign_in(password=password)
-                    logger.info("Authentication successful with 2FA!")
+                if code.lower() == "qr":
+                    if not await _qr_login_or_report(client):
+                        return False
+                    logged_in_by_qr = True
                 else:
-                    raise
+                    try:
+                        # Sign in with code
+                        await client.sign_in(config.phone, code)
+                        logger.info("Authentication successful!")
+
+                    except Exception as e:
+                        # If code is wrong or 2FA is enabled
+                        if "Two-steps verification" in str(e) or "password" in str(e).lower():
+                            print("\n" + "=" * 60)
+                            print("Two-factor authentication is enabled on your account.")
+                            print("=" * 60)
+                            password = input("Enter your 2FA password: ").strip()
+                            await client.sign_in(password=password)
+                            logger.info("Authentication successful with 2FA!")
+                        else:
+                            raise
         else:
             logger.info("Already authorized!")
 
         # Verify authentication
         me = await client.get_me()
+        # A QR scan logs in whichever account scanned it, so a login made in
+        # this run is checked against TELEGRAM_PHONE and revoked on a mismatch.
+        # (The code path is bound to the phone by Telegram itself.)
+        if logged_in_by_qr and not _same_phone_number(me.phone, config.phone):
+            await client.log_out()
+            logger.error(
+                "The account that scanned the QR code does not belong to TELEGRAM_PHONE, so "
+                "that login was discarded. Run the login again from the app logged in as "
+                "TELEGRAM_PHONE, or correct TELEGRAM_PHONE if the number is written in a "
+                "different form."
+            )
+            return False
         logger.info("=" * 60)
         logger.info("Authentication verified!")
         logger.info(f"Logged in as: {me.first_name} {me.last_name or ''}")
@@ -136,7 +294,7 @@ async def setup_authentication():
         return False
 
 
-def main():
+def main(qr: bool = False):
     """Main entry point."""
     print("\n" + "=" * 60)
     print("Telegram Backup - Authentication Setup")
@@ -145,11 +303,11 @@ def main():
     print("the session file for use with the backup automation.")
     print("\nMake sure you have:")
     print("  1. Created a .env file with your API credentials")
-    print("  2. Access to your Telegram account to receive verification code")
+    print("  2. A Telegram app logged in to the account, to receive the code or scan the QR")
     print("\n" + "=" * 60 + "\n")
 
     # Run authentication
-    success = asyncio.run(setup_authentication())
+    success = asyncio.run(setup_authentication(qr=qr))
 
     if success:
         print("\n✓ Setup completed successfully!")

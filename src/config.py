@@ -67,9 +67,12 @@ def build_telegram_proxy_from_env() -> dict | None:
     proxy_port = os.getenv("TELEGRAM_PROXY_PORT", "").strip()
     proxy_username = os.getenv("TELEGRAM_PROXY_USERNAME", "").strip()
     proxy_password = os.getenv("TELEGRAM_PROXY_PASSWORD", "").strip()
+    proxy_secret = os.getenv("TELEGRAM_PROXY_SECRET", "").strip()
     proxy_rdns = os.getenv("TELEGRAM_PROXY_RDNS")
 
-    has_proxy_config = any([proxy_type, proxy_addr, proxy_port, proxy_username, proxy_password, proxy_rdns])
+    has_proxy_config = any(
+        [proxy_type, proxy_addr, proxy_port, proxy_username, proxy_password, proxy_secret, proxy_rdns]
+    )
     if not has_proxy_config:
         return None
 
@@ -84,8 +87,8 @@ def build_telegram_proxy_from_env() -> dict | None:
         missing = ", ".join(missing_fields)
         raise ValueError(f"Telegram proxy configuration is incomplete. Missing required settings: {missing}")
 
-    if proxy_type != "socks5":
-        raise ValueError("TELEGRAM_PROXY_TYPE must be 'socks5'")
+    if proxy_type not in {"socks5", "mtproxy"}:
+        raise ValueError("TELEGRAM_PROXY_TYPE must be 'socks5' or 'mtproxy'")
 
     try:
         parsed_port = int(proxy_port)
@@ -99,6 +102,27 @@ def build_telegram_proxy_from_env() -> dict | None:
         parsed_rdns = _parse_bool(proxy_rdns, default=False)
     except ValueError as e:
         raise ValueError(f"TELEGRAM_PROXY_RDNS must be a boolean value: {e}") from e
+
+    if proxy_type == "mtproxy":
+        if not proxy_secret:
+            raise ValueError("TELEGRAM_PROXY_SECRET is required for MTProxy")
+        if proxy_username or proxy_password:
+            raise ValueError("TELEGRAM_PROXY_USERNAME and TELEGRAM_PROXY_PASSWORD are invalid for MTProxy")
+        if parsed_rdns:
+            raise ValueError("TELEGRAM_PROXY_RDNS must be false for MTProxy")
+        # Telethon accepts more forms than it handles: it drops the domain of a
+        # FakeTLS ``ee`` secret, keeps an uppercase ``DD`` as key bytes, and
+        # fails only at connect for anything that is not 16 bytes. Check the
+        # format here, never echoing the value, and keep the bare 16-byte key.
+        secret = proxy_secret.lower()
+        if len(secret) > 32 and secret.startswith("ee"):
+            raise ValueError("TELEGRAM_PROXY_SECRET: FakeTLS (ee) secrets are not supported")
+        if not re.fullmatch(r"(dd)?[0-9a-f]{32}", secret):
+            raise ValueError("TELEGRAM_PROXY_SECRET must be 32 hexadecimal characters, optionally prefixed with dd")
+        return {"proxy_type": "mtproxy", "addr": proxy_addr, "port": parsed_port, "secret": secret[-32:]}
+
+    if proxy_secret:
+        raise ValueError("TELEGRAM_PROXY_SECRET is invalid for SOCKS5")
 
     if bool(proxy_username) != bool(proxy_password):
         raise ValueError(
@@ -117,6 +141,23 @@ def build_telegram_proxy_from_env() -> dict | None:
         proxy["password"] = proxy_password
 
     return proxy
+
+
+def _telegram_proxy_client_kwargs(proxy: dict | None) -> dict:
+    """Translate the validated proxy into Telethon client kwargs."""
+    if proxy is None:
+        return {}
+    if proxy["proxy_type"] == "mtproxy":
+        from telethon.network.connection.tcpmtproxy import ConnectionTcpMTProxyRandomizedIntermediate
+
+        # Telethon strips a leading "dd" or "ee" before decoding. The fixed "dd"
+        # makes it strip exactly that, so a key whose own first byte is dd or
+        # ee keeps all 16 bytes; the codec is already randomized intermediate.
+        return {
+            "connection": ConnectionTcpMTProxyRandomizedIntermediate,
+            "proxy": (proxy["addr"], proxy["port"], "dd" + proxy["secret"]),
+        }
+    return {"proxy": dict(proxy)}
 
 
 # The name this app shows under Telegram's Settings > Devices. Without it Telethon
@@ -164,9 +205,7 @@ def build_telegram_client_kwargs() -> dict:
     except ValueError:
         threshold = 60
     kwargs: dict = {"flood_sleep_threshold": threshold, **telegram_device_kwargs(telegram_device_model_from_env())}
-    proxy = build_telegram_proxy_from_env()
-    if proxy is not None:
-        kwargs["proxy"] = dict(proxy)
+    kwargs.update(_telegram_proxy_client_kwargs(build_telegram_proxy_from_env()))
     return kwargs
 
 
@@ -740,7 +779,10 @@ class Config:
             total_topics = sum(len(t) for t in self.skip_topic_ids.values())
             logger.info(f"Topic filtering: skipping {total_topics} topic(s) across {len(self.skip_topic_ids)} chat(s)")
         if self.telegram_proxy:
-            logger.info("Telegram proxy enabled (type=socks5, rdns=%s)", self.telegram_proxy["rdns"])
+            if self.telegram_proxy["proxy_type"] == "mtproxy":
+                logger.info("Telegram proxy enabled (type=mtproxy)")
+            else:
+                logger.info("Telegram proxy enabled (type=socks5, rdns=%s)", self.telegram_proxy["rdns"])
             logger.debug(
                 "Telegram proxy endpoint: %s:%s",
                 self.telegram_proxy["addr"],
@@ -1192,8 +1234,7 @@ class Config:
         except ValueError:
             threshold = 60
         kwargs: dict = {"flood_sleep_threshold": threshold, **telegram_device_kwargs(self.telegram_device_model)}
-        if self.telegram_proxy is not None:
-            kwargs["proxy"] = dict(self.telegram_proxy)
+        kwargs.update(_telegram_proxy_client_kwargs(self.telegram_proxy))
         return kwargs
 
 
