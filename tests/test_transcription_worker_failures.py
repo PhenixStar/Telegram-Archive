@@ -14,8 +14,11 @@ import pytest
 from src.transcription_worker import (
     _MAX_TRANSCRIPTION_ATTEMPTS,
     _TRANSCRIPTION_FAILED_SENTINEL,
+    TranscriptionSettings,
     TranscriptionWorker,
 )
+
+_CFG = TranscriptionSettings(api_url="http://api")
 
 
 def _worker(tmp_path):
@@ -38,7 +41,7 @@ class TestPermanentFailures:
         client = AsyncMock()
 
         for _ in range(_MAX_TRANSCRIPTION_ATTEMPTS):
-            assert await worker._process_one(client, _item(str(empty)), "http://api") is False
+            assert (await worker._process_one(client, _item(str(empty)), _CFG)).status == "failed"
 
         client.post.assert_not_awaited()
         db.update_ocr_text.assert_awaited_once_with(126, 55, _TRANSCRIPTION_FAILED_SENTINEL)
@@ -54,7 +57,7 @@ class TestPermanentFailures:
         client.post.return_value = response
 
         for _ in range(_MAX_TRANSCRIPTION_ATTEMPTS):
-            assert await worker._process_one(client, _item(str(audio)), "http://api") is False
+            assert (await worker._process_one(client, _item(str(audio)), _CFG)).status != "done"
 
         db.update_ocr_text.assert_awaited_once_with(126, 55, _TRANSCRIPTION_FAILED_SENTINEL)
 
@@ -69,7 +72,7 @@ class TestPermanentFailures:
         client.post.return_value = response
 
         for _ in range(_MAX_TRANSCRIPTION_ATTEMPTS + 2):
-            assert await worker._process_one(client, _item(str(audio)), "http://api") is False
+            assert (await worker._process_one(client, _item(str(audio)), _CFG)).status != "done"
 
         # 5xx is transient: the row must stay in the queue for a later retry.
         db.update_ocr_text.assert_not_awaited()
@@ -85,7 +88,7 @@ class TestPermanentFailures:
         client.post.return_value = response
 
         for _ in range(_MAX_TRANSCRIPTION_ATTEMPTS + 2):
-            assert await worker._process_one(client, _item(str(audio)), "http://api") is False
+            assert (await worker._process_one(client, _item(str(audio)), _CFG)).status != "done"
 
         db.update_ocr_text.assert_not_awaited()
 

@@ -6,11 +6,13 @@ Handles FTS5, AI comments, OCR text, transcription progress, and vector embeddin
 import html as html_mod
 import json
 import logging
+from collections.abc import Sequence
 from typing import Any
 
-from sqlalchemy import and_, func, or_, select, text
+from sqlalchemy import and_, case, func, or_, select, text
 from sqlalchemy.orm import selectinload
 
+from ..transcription_worker import TRANSCRIBABLE_DOCUMENT_MIME_PREFIXES, TRANSCRIBABLE_TYPES
 from .models import Media, Message, MessageEmbedding, User
 
 logger = logging.getLogger(__name__)
@@ -249,27 +251,108 @@ class SearchMixin:
                 for r in result
             ]
 
-    async def get_messages_needing_transcription(self, limit: int = 50) -> list[dict[str, Any]]:
-        """Get voice messages that haven't been transcribed yet (across all chats)."""
+    @staticmethod
+    def _transcribable_filter(types):
+        """SQL form of transcription_worker.is_transcribable over ``types``; None when none is valid.
+
+        A ``document`` qualifies only with an audio or video mime type.
+        """
+        wanted = sorted({t for t in types if isinstance(t, str) and t in TRANSCRIBABLE_TYPES})
+        if not wanted:
+            return None
+        has_sound = or_(
+            Media.type != "document",
+            *(func.lower(Media.mime_type).like(f"{prefix}%") for prefix in TRANSCRIBABLE_DOCUMENT_MIME_PREFIXES),
+        )
+        return and_(Media.type.in_(wanted), has_sound)
+
+    async def get_messages_needing_transcription(
+        self,
+        limit: int = 50,
+        types: Sequence[str] = ("voice",),
+        priority_chat_ids: Sequence[int] = (),
+    ) -> list[dict[str, Any]]:
+        """Downloaded media of ``types`` whose message has no ocr_text yet (across all chats).
+
+        ``priority_chat_ids`` orders the result only: media of those chats
+        first, in list order, then the rest, newest message first. It never
+        widens what qualifies.
+        """
+        eligible = self._transcribable_filter(types)
+        if eligible is None or limit <= 0:
+            return []
+        ranks: dict[int, int] = {}
+        for chat_id in priority_chat_ids:
+            if isinstance(chat_id, int) and not isinstance(chat_id, bool):
+                ranks.setdefault(chat_id, len(ranks))
+        order = [Message.date.desc()]
+        if ranks:
+            order.insert(0, case(ranks, value=Message.chat_id, else_=len(ranks)))
         async with self.db_manager.async_session_factory() as session:
             stmt = (
-                select(Message.id, Message.chat_id, Media.file_path)
-                .join(Media, and_(Media.message_id == Message.id, Media.chat_id == Message.chat_id))
-                .where(
-                    and_(
-                        Message.ocr_text.is_(None),
-                        Media.type == "voice",
-                        Media.downloaded == 1,
-                    )
+                select(
+                    Message.id, Message.chat_id, Media.file_path, Media.type, Media.mime_type, Media.content_hash
                 )
-                .order_by(Message.date.desc())
+                .join(Media, and_(Media.message_id == Message.id, Media.chat_id == Message.chat_id))
+                .where(and_(Message.ocr_text.is_(None), Media.downloaded == 1, eligible))
+                .order_by(*order)
                 .limit(limit)
             )
             result = await session.execute(stmt)
             return [
-                {"message_id": r[0], "chat_id": r[1], "file_path": r[2]}
+                {
+                    "message_id": r[0], "chat_id": r[1], "file_path": r[2],
+                    "type": r[3], "mime_type": r[4], "content_hash": r[5],
+                }
                 for r in result
             ]
+
+    async def get_transcription_item(self, chat_id: int, message_id: int) -> dict[str, Any] | None:
+        """The message's first downloaded media with the fields the transcript button needs, or None."""
+        async with self.db_manager.async_session_factory() as session:
+            stmt = (
+                select(
+                    Message.id, Message.chat_id, Message.ocr_text, Media.file_path, Media.type,
+                    Media.mime_type, Media.content_hash,
+                )
+                .join(Media, and_(Media.message_id == Message.id, Media.chat_id == Message.chat_id))
+                .where(and_(Message.chat_id == chat_id, Message.id == message_id, Media.file_path.isnot(None)))
+                .limit(1)
+            )
+            r = (await session.execute(stmt)).first()
+            if r is None:
+                return None
+            return {
+                "message_id": r[0], "chat_id": r[1], "ocr_text": r[2], "file_path": r[3],
+                "type": r[4], "mime_type": r[5], "content_hash": r[6],
+            }
+
+    async def find_transcript_by_content_hash(
+        self, content_hash: str, tag: str, *, exclude: tuple[int, int] | None = None
+    ) -> str | None:
+        """A stored transcript of the same audio (``media.content_hash``) made with options ``tag``.
+
+        Matches the ``opt=<tag>`` the worker writes into the transcript
+        prefix; an untagged transcript from before the tag is never found.
+        ``exclude`` is the (chat_id, message_id) asking.
+        """
+        if not content_hash or not tag or not tag.isalnum():
+            return None
+        conditions = [
+            Media.content_hash == content_hash,
+            Message.ocr_text.like(f"[Voice%opt={tag}]%"),
+        ]
+        if exclude is not None:
+            conditions.append(~and_(Message.chat_id == exclude[0], Message.id == exclude[1]))
+        async with self.db_manager.async_session_factory() as session:
+            stmt = (
+                select(Message.ocr_text)
+                .join(Media, and_(Media.message_id == Message.id, Media.chat_id == Message.chat_id))
+                .where(and_(*conditions))
+                .order_by(Message.date.desc())
+                .limit(1)
+            )
+            return (await session.execute(stmt)).scalar_one_or_none()
 
     async def get_messages_needing_translation(
         self, chat_id: int, limit: int = 20
@@ -376,19 +459,22 @@ class SearchMixin:
 
             return {"processed": processed, "total": total}
 
-    async def get_transcription_progress(self) -> dict[str, int]:
-        """Get global voice transcription progress: processed vs total."""
+    async def get_transcription_progress(self, types: Sequence[str] = ("voice",)) -> dict[str, int]:
+        """Global transcription progress over the media transcribed ahead of time: processed vs total."""
+        eligible = self._transcribable_filter(types)
+        if eligible is None:
+            return {"processed": 0, "total": 0}
         async with self.db_manager.async_session_factory() as session:
             total_result = await session.execute(
                 select(func.count(Media.id))
                 .join(Message, and_(Media.message_id == Message.id, Media.chat_id == Message.chat_id))
-                .where(and_(Media.type == "voice", Media.downloaded == 1))
+                .where(and_(eligible, Media.downloaded == 1))
             )
             total = total_result.scalar() or 0
             processed_result = await session.execute(
                 select(func.count(Media.id))
                 .join(Message, and_(Media.message_id == Message.id, Media.chat_id == Message.chat_id))
-                .where(and_(Media.type == "voice", Media.downloaded == 1, Message.ocr_text.isnot(None)))
+                .where(and_(eligible, Media.downloaded == 1, Message.ocr_text.isnot(None)))
             )
             processed = processed_result.scalar() or 0
             return {"processed": processed, "total": total}

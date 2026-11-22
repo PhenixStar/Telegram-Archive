@@ -31,6 +31,13 @@ from .dependencies import (
 
 router = APIRouter()
 
+# ai.transcription.* keys beyond the original four (api_url, enabled,
+# rate_limit, batch_size), carried by AI profiles when present.
+TRANSCRIPTION_EXTRA_KEYS = (
+    "provider", "api_key", "model", "preset", "language", "diarize",
+    "types", "priority_chat_ids", "max_upload_mb",
+)
+
 # ---------------------------------------------------------------------------
 # AI config defaults (seeded during lifespan)
 # ---------------------------------------------------------------------------
@@ -58,6 +65,18 @@ def get_ai_config_defaults() -> dict:
         "ai.transcription.enabled": "true",
         "ai.transcription.rate_limit": "2",
         "ai.transcription.batch_size": "50",
+        # Provider choice: voicebox (the fork's own endpoint) stays the default;
+        # openai (any OpenAI-compatible server) and akou are opt-in.
+        "ai.transcription.provider": "voicebox",
+        "ai.transcription.api_key": "",
+        "ai.transcription.model": "",
+        "ai.transcription.preset": "auto",
+        "ai.transcription.language": "",
+        "ai.transcription.diarize": "false",
+        # What is transcribed ahead of time; any file with sound can still be pressed.
+        "ai.transcription.types": "voice",
+        "ai.transcription.priority_chat_ids": "",
+        "ai.transcription.max_upload_mb": "500",
         "ai.translation.enabled": "true",
         "ai.translation.target_lang": deps.config.translation_target_lang,
         "ai.translation.rate_limit": "2",
@@ -133,6 +152,7 @@ def _snapshot_current_config(settings: dict) -> dict:
             "enabled": settings.get("ai.transcription.enabled", "true"),
             "rate_limit": settings.get("ai.transcription.rate_limit", "2"),
             "batch_size": settings.get("ai.transcription.batch_size", "50"),
+            **{name: settings.get(f"ai.transcription.{name}", "") for name in TRANSCRIPTION_EXTRA_KEYS},
         },
         "system_prompt": settings.get("ai.system_prompt", ""),
     }
@@ -162,6 +182,11 @@ async def _apply_profile_to_settings(config: dict) -> None:
         "ai.transcription.rate_limit": config.get("transcription", {}).get("rate_limit", "2"),
         "ai.transcription.batch_size": config.get("transcription", {}).get("batch_size", "50"),
     }
+    # Keys added after the first profiles were saved: an older profile without
+    # them leaves the current provider settings alone.
+    for name in TRANSCRIPTION_EXTRA_KEYS:
+        if name in config.get("transcription", {}):
+            flat_map[f"ai.transcription.{name}"] = config["transcription"][name]
     if config.get("system_prompt"):
         flat_map["ai.system_prompt"] = config["system_prompt"]
     for key, value in flat_map.items():
@@ -450,6 +475,15 @@ async def ai_config_endpoint(user: UserContext = Depends(require_auth)):
             "enabled": ai_keys.get("ai.transcription.enabled", "true") == "true",
             "rate_limit": ai_keys.get("ai.transcription.rate_limit", "2"),
             "batch_size": ai_keys.get("ai.transcription.batch_size", "50"),
+            "provider": ai_keys.get("ai.transcription.provider", "") or "voicebox",
+            "api_key_set": bool(ai_keys.get("ai.transcription.api_key", "")),
+            "model": ai_keys.get("ai.transcription.model", ""),
+            "preset": ai_keys.get("ai.transcription.preset", "") or "auto",
+            "language": ai_keys.get("ai.transcription.language", ""),
+            "diarize": ai_keys.get("ai.transcription.diarize", "false") == "true",
+            "types": ai_keys.get("ai.transcription.types", "") or "voice",
+            "priority_chat_ids": ai_keys.get("ai.transcription.priority_chat_ids", ""),
+            "max_upload_mb": ai_keys.get("ai.transcription.max_upload_mb", "") or "500",
         },
         "translation": {
             "api_url": ai_keys.get("ai.translation.api_url", ""),
@@ -536,10 +570,16 @@ async def test_ai_connection(request: Request, user: UserContext = Depends(requi
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
             if test_type == "whisper":
-                resp = await client.get(f"{api_url}/health", headers=headers)
+                # The transcription provider's own probe: Voicebox /health,
+                # akou /v1/server, an OpenAI-compatible server /v1/models.
+                provider = body.get("provider") or "voicebox"
+                base = api_url[:-3] if api_url.endswith("/v1") else api_url
+                path = {"akou": f"{base}/v1/server", "openai": f"{base}/v1/models"}.get(provider, f"{api_url}/health")
+                resp = await client.get(path, headers=headers)
+                label = {"akou": "akou", "openai": "OpenAI-compatible server"}.get(provider, "Whisper")
                 if resp.status_code < 500:
-                    return {"status": "ok", "message": f"Whisper connected ({resp.status_code})"}
-                return {"status": "error", "message": f"Whisper unreachable ({resp.status_code})"}
+                    return {"status": "ok", "message": f"{label} connected ({resp.status_code})"}
+                return {"status": "error", "message": f"{label} unreachable ({resp.status_code})"}
             elif test_type == "vault":
                 resp = await client.get(f"{api_url}/profiles", headers=headers)
                 if resp.status_code < 500:
