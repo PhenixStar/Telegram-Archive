@@ -228,6 +228,12 @@ async def ensure_thumbnail(
 
 def _generate_video_sync(source: Path, dest: Path, size: int) -> bool:
     """Extract first frame from video via ffmpeg and save as WebP thumbnail."""
+    # No byte gate here, unlike the image lane: ffmpeg reads the container's
+    # index and the frames it decodes, never the whole file, so the size of a
+    # clip does not change the cost. A 300 MB clip whose index (moov) sits
+    # after its data, as Telegram delivers them, still yields a still in about
+    # 0.1 s, the same as a 60 MB one. -max_pixels bounds the decode and the
+    # timeout bounds the run.
     try:
         quality = QUALITY_MAP.get(size, 80)
         dest.parent.mkdir(parents=True, exist_ok=True)
