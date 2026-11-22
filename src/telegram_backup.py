@@ -40,6 +40,12 @@ from .backup_extraction import BackupExtractionMixin
 from .backup_media import BackupMediaMixin
 from .config import Config, sync_deletions_edits_window
 from .connection import TelegramConnection
+from .custom_emoji import (
+    collect_stored_custom_emoji,
+    fetch_custom_emoji,
+    note_entities_custom_emoji,
+    note_message_custom_emoji,
+)
 from .db import DatabaseAdapter, create_adapter
 from .folder_utils import (
     FolderChat,
@@ -1015,6 +1021,10 @@ class TelegramBackup(BackupMediaMixin, BackupExtractionMixin):
             logger.info("Backing up chat folders...")
             await self._backup_folders()
 
+            # The pictures of custom emoji seen in reactions and text. Always
+            # fetched, like profile photos, so DOWNLOAD_MEDIA does not gate them.
+            await self._fetch_custom_emoji()
+
             # Calculate and cache statistics (also updates metadata for the viewer)
             duration = (datetime.now() - start_time).total_seconds()
             stats = await self.db.calculate_and_store_statistics(storage_path=self.config.backup_path)
@@ -1831,6 +1841,7 @@ class TelegramBackup(BackupMediaMixin, BackupExtractionMixin):
     async def _commit_batch(self, batch_data: list[dict], chat_id: int) -> None:
         """Persist a batch of processed messages, their media and reactions to the DB."""
         await self.db.insert_messages_batch(batch_data)
+        await note_message_custom_emoji(self.db, batch_data)
 
         for msg in batch_data:
             if msg.get("_media_data"):
@@ -2175,17 +2186,45 @@ class TelegramBackup(BackupMediaMixin, BackupExtractionMixin):
         replaces nothing.
         """
         whole = await complete_rich_message(self.client, message)
-        return await self.db.update_message_text(
+        formatting = message_formatting(message)
+        outcome = await self.db.update_message_text(
             chat_id,
             message.id,
             effective_message_text(message),
             message.edit_date,
             text_may_be_truncated=not whole,
             edit_hide=message_edit_hide(message),
-            formatting=message_formatting(message),
+            formatting=formatting,
             source=source,
             media_changed=media_changed,
         )
+        await note_entities_custom_emoji(self.db, formatting.get("entities"))
+        return outcome
+
+    async def _fetch_custom_emoji(self) -> dict | None:
+        """Collect the custom emoji stored before the table existed (once), then fetch pending files.
+
+        Never fails the run. Skipped when the media folder is not visibly
+        there, so a file never lands beside a missing volume.
+        """
+        media_root = visible_media_root(self.config.media_path)
+        if media_root is None:
+            return None
+        try:
+            await collect_stored_custom_emoji(self.db)
+            counts = await fetch_custom_emoji(self.client, self.db, media_root, call=call_with_flood_retry)
+        except Exception as e:
+            logger.warning(f"Custom emoji fetch failed: {type(e).__name__}")
+            return None
+        if counts["asked"]:
+            logger.info(
+                f"Custom emoji: {counts['saved']} saved, {counts['present']} already there, "
+                f"{counts['unavailable']} unavailable, {counts['unsupported'] + counts['oversize']} skipped, "
+                f"{counts['failed']} failed, {counts['deferred']} deferred"
+            )
+        if counts["flood_wait_seconds"]:
+            logger.warning(f"Custom emoji paused for {counts['flood_wait_seconds']}s after a FloodWait; next run")
+        return counts
 
     @staticmethod
     def _name_media_file(media_data: dict, message: Message, source: str = "backup") -> None:

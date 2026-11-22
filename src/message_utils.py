@@ -733,6 +733,10 @@ def serialize_message_entity(entity: object) -> dict:
     language = getattr(entity, "language", None)
     if language:
         data["language"] = language
+    # A custom (premium) emoji: the id its picture is fetched by (custom_emoji.py).
+    document_id = getattr(entity, "document_id", None)
+    if isinstance(document_id, int) and not isinstance(document_id, bool):
+        data["document_id"] = document_id
     return data
 
 

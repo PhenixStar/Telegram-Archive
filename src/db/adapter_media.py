@@ -3,8 +3,10 @@
 Handles insert, query, update, delete for media files and message reactions.
 """
 
+import json
 import logging
-from collections.abc import Collection
+import re
+from collections.abc import Collection, Iterable
 from datetime import datetime
 from typing import Any
 
@@ -12,7 +14,16 @@ from sqlalchemy import and_, delete, func, insert, or_, select, text, update
 
 from ..message_utils import stored_media_file_id, utcnow_naive
 from .adapter import _strip_tz, retry_on_locked
-from .models import Media, MediaVersion, Message, Reaction, ReactionHistory, User
+from .models import (
+    CustomEmoji,
+    Media,
+    MediaVersion,
+    Message,
+    MessageVersion,
+    Reaction,
+    ReactionHistory,
+    User,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -869,6 +880,10 @@ class MediaMixin:
             if not changed and not history_written:
                 return "noop"
 
+            # A custom emoji seen for the first time gets a pending row in the
+            # same transaction; the backup fetches its file later.
+            await self._note_custom_emoji(session, {i for e in desired if (i := custom_emoji_reaction_id(e))})
+
             try:
                 # Deletes first: a rewritten emoji reuses (emoji, user_id) pairs
                 # that uq_reaction holds until the old rows are gone.
@@ -1168,6 +1183,247 @@ class MediaMixin:
             )
             result = await session.execute(stmt)
             return {row[0]: row[1] for row in result.all()}
+
+    # ========== Custom emoji ==========
+
+    async def _note_custom_emoji(self, session, document_ids: Iterable[int]) -> None:
+        """Add a pending ``custom_emoji`` row for each id not known yet, in the caller's transaction.
+
+        ON CONFLICT DO NOTHING: a known id keeps its row as it is. The ids go
+        sorted, so two writers meeting the same new ids take them in the same
+        order and never wait on each other in a circle on PostgreSQL.
+        """
+        ids = sorted(set(document_ids))
+        if not ids:
+            return
+        if self._is_sqlite:
+            from sqlalchemy.dialects.sqlite import insert as dialect_insert
+        else:
+            from sqlalchemy.dialects.postgresql import insert as dialect_insert
+        now = utcnow_naive()
+        for start in range(0, len(ids), _CHUNK):
+            stmt = dialect_insert(CustomEmoji).values(
+                [{"document_id": document_id, "first_seen": now} for document_id in ids[start : start + _CHUNK]]
+            )
+            await session.execute(stmt.on_conflict_do_nothing(index_elements=["document_id"]))
+
+    @retry_on_locked()
+    async def note_custom_emoji(self, document_ids: Iterable[int]) -> int:
+        """Add a pending row for each id not known yet; how many were new. No query for no ids."""
+        ids = sorted({i for i in document_ids if custom_emoji_document_id(i) is not None})
+        if not ids:
+            return 0
+        async with self.db_manager.async_session_factory() as session:
+            known: set[int] = set()
+            for start in range(0, len(ids), _CHUNK):
+                result = await session.execute(
+                    select(CustomEmoji.document_id).where(CustomEmoji.document_id.in_(ids[start : start + _CHUNK]))
+                )
+                known.update(result.scalars().all())
+            fresh = [document_id for document_id in ids if document_id not in known]
+            if not fresh:
+                return 0
+            await self._note_custom_emoji(session, fresh)
+            await session.commit()
+            return len(fresh)
+
+    @staticmethod
+    def _pending_custom_emoji(max_attempts: int):
+        return and_(
+            CustomEmoji.downloaded == 0,
+            CustomEmoji.skip_reason.is_(None),
+            CustomEmoji.attempts < max_attempts,
+        )
+
+    async def get_pending_custom_emoji(self, limit: int, max_attempts: int) -> list[int]:
+        """Ids still to fetch, oldest first: not downloaded, no skip reason, under ``max_attempts``."""
+        async with self.db_manager.async_session_factory() as session:
+            result = await session.execute(
+                select(CustomEmoji.document_id)
+                .where(self._pending_custom_emoji(max_attempts))
+                .order_by(CustomEmoji.first_seen, CustomEmoji.document_id)
+                .limit(limit)
+            )
+            return list(result.scalars().all())
+
+    async def count_pending_custom_emoji(self, max_attempts: int) -> int:
+        """How many ids ``get_pending_custom_emoji`` would list with no limit."""
+        async with self.db_manager.async_session_factory() as session:
+            result = await session.execute(
+                select(func.count()).select_from(CustomEmoji).where(self._pending_custom_emoji(max_attempts))
+            )
+            return int(result.scalar() or 0)
+
+    @retry_on_locked()
+    async def update_custom_emoji(self, document_id: int, values: dict[str, Any]) -> None:
+        """Write what a fetch learned about one id: its file, its kind, or why it holds none."""
+        values = {key: value for key, value in values.items() if key in _CUSTOM_EMOJI_WRITABLE}
+        if not values:
+            return
+        async with self.db_manager.async_session_factory() as session:
+            await session.execute(update(CustomEmoji).where(CustomEmoji.document_id == document_id).values(**values))
+            await session.commit()
+
+    @retry_on_locked()
+    async def count_custom_emoji_attempt(self, document_id: int, reason: str, max_attempts: int) -> bool:
+        """One more fetch that found nothing; at ``max_attempts`` the row gets ``reason``.
+
+        Two UPDATE statements, not a read and a write: the listener and a
+        backup run can count the same id at once without losing an attempt.
+        True when this attempt capped the row.
+        """
+        pending = and_(CustomEmoji.document_id == document_id, CustomEmoji.downloaded == 0)
+        async with self.db_manager.async_session_factory() as session:
+            counted = await session.execute(
+                update(CustomEmoji).where(pending).values(attempts=func.coalesce(CustomEmoji.attempts, 0) + 1)
+            )
+            if not counted.rowcount:
+                await session.rollback()
+                return False
+            capped = await session.execute(
+                update(CustomEmoji)
+                .where(pending, CustomEmoji.attempts >= max_attempts, CustomEmoji.skip_reason.is_(None))
+                .values(skip_reason=reason)
+            )
+            await session.commit()
+            return bool(capped.rowcount)
+
+    async def get_custom_emoji(self, document_ids: Iterable[int]) -> dict[int, dict[str, Any]]:
+        """{id: row} of the known ids among ``document_ids``; unknown ids are left out."""
+        ids = sorted({i for i in document_ids if custom_emoji_document_id(i) is not None})
+        rows: dict[int, dict[str, Any]] = {}
+        if not ids:
+            return rows
+        async with self.db_manager.async_session_factory() as session:
+            for start in range(0, len(ids), _CHUNK):
+                result = await session.execute(
+                    select(CustomEmoji).where(CustomEmoji.document_id.in_(ids[start : start + _CHUNK]))
+                )
+                for row in result.scalars().all():
+                    rows[row.document_id] = {
+                        "document_id": row.document_id,
+                        "file_name": row.file_name,
+                        "mime_type": row.mime_type,
+                        "alt": row.alt,
+                        "text_color": row.text_color,
+                        "downloaded": row.downloaded,
+                        "skip_reason": row.skip_reason,
+                    }
+        return rows
+
+    async def get_message_custom_emoji(self, chat_id: int, message_ids: Collection[int]) -> dict[int, dict[int, int]]:
+        """{message id: {entity offset: document id}} of the custom emoji in some messages' text.
+
+        Read here because a document id is above 2**53: the browser cannot
+        take it from the messages API's JSON numbers without losing digits, so
+        the viewer asks for the exact ids by message and offset instead.
+        Messages without one are left out.
+        """
+        ids = sorted({int(i) for i in message_ids})
+        found: dict[int, dict[int, int]] = {}
+        if not ids:
+            return found
+        async with self.db_manager.async_session_factory() as session:
+            for start in range(0, len(ids), _CHUNK):
+                result = await session.execute(
+                    select(Message.id, Message.raw_data).where(
+                        Message.chat_id == chat_id,
+                        Message.id.in_(ids[start : start + _CHUNK]),
+                        Message.raw_data.like(_CUSTOM_EMOJI_LIKE),
+                    )
+                )
+                for message_id, raw_data in result.all():
+                    offsets = custom_emoji_offsets(_raw_entities(raw_data))
+                    if offsets:
+                        found[message_id] = offsets
+        return found
+
+    async def get_stored_custom_emoji_ids(self) -> set[int]:
+        """Every custom emoji id the archive already holds: reactions, their history, text and its versions.
+
+        A full read of the four tables (``LIKE`` filtered, streamed), meant for
+        the one collection after the upgrade, not for every run.
+        """
+        ids: set[int] = set()
+        async with self.db_manager.async_session_factory() as session:
+            for table in (Reaction, ReactionHistory):
+                result = await session.execute(select(table.emoji).where(table.emoji.like("custom\\_%", escape="\\")).distinct())
+                ids.update(i for e in result.scalars().all() if (i := custom_emoji_reaction_id(e)))
+            for column, extract in ((Message.raw_data, _raw_entities), (MessageVersion.entities, _json_entities)):
+                stream = await session.stream(
+                    select(column).where(column.like(_CUSTOM_EMOJI_LIKE)).execution_options(yield_per=1000)
+                )
+                async for (value,) in stream:
+                    ids.update(custom_emoji_ids_from_entities(extract(value)))
+        return ids
+
+
+# ========== Custom emoji helpers (module level, stdlib only: the viewer image has no telethon) ==========
+
+_CHUNK = 500
+_CUSTOM_EMOJI_LIKE = '%"custom_emoji"%'
+_CUSTOM_EMOJI_WRITABLE = frozenset(
+    {"file_name", "mime_type", "width", "height", "alt", "text_color", "downloaded", "skip_reason", "download_date"}
+)
+# The file of a custom emoji is kept once per id under <media>/<CUSTOM_EMOJI_DIR>.
+CUSTOM_EMOJI_DIR = "_emoji"
+CUSTOM_EMOJI_REACTION_RE = re.compile(r"^custom_(\d{1,19})$")
+CUSTOM_EMOJI_FILE_RE = re.compile(r"^\d{1,19}\.(webp|tgs|webm)$")
+# The three kinds Telegram serves a custom emoji as, the same as stickers.
+CUSTOM_EMOJI_EXTENSIONS = {"image/webp": ".webp", "application/x-tgsticker": ".tgs", "video/webm": ".webm"}
+_MAX_DOCUMENT_ID = 2**63 - 1
+
+
+def custom_emoji_document_id(value: object) -> int | None:
+    """A positive 64-bit document id, or None."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if 0 < value <= _MAX_DOCUMENT_ID else None
+
+
+def custom_emoji_reaction_id(emoji: object) -> int | None:
+    """The document id of a stored ``custom_<id>`` reaction, or None for any other value."""
+    match = CUSTOM_EMOJI_REACTION_RE.match(emoji) if isinstance(emoji, str) else None
+    return custom_emoji_document_id(int(match[1])) if match else None
+
+
+def custom_emoji_offsets(entities: object) -> dict[int, int]:
+    """{offset: document id} of the ``custom_emoji`` entities in a stored entity list."""
+    found: dict[int, int] = {}
+    for entity in entities if isinstance(entities, list) else ():
+        if isinstance(entity, dict) and entity.get("type") == "custom_emoji":
+            document_id = custom_emoji_document_id(entity.get("document_id"))
+            offset = entity.get("offset")
+            if document_id is not None and isinstance(offset, int) and not isinstance(offset, bool):
+                found[offset] = document_id
+    return found
+
+
+def custom_emoji_ids_from_entities(entities: object) -> set[int]:
+    """The custom emoji ids of a stored entity list (anything else yields nothing)."""
+    return set(custom_emoji_offsets(entities).values())
+
+
+def custom_emoji_file_name(document_id: int, mime_type: object) -> str | None:
+    """``<id>.webp|.tgs|.webm`` for a kind the viewer draws, else None."""
+    extension = CUSTOM_EMOJI_EXTENSIONS.get(mime_type.lower() if isinstance(mime_type, str) else "")
+    return f"{document_id}{extension}" if extension and custom_emoji_document_id(document_id) is not None else None
+
+
+def _json_entities(value: object) -> object:
+    """A JSON entity list (``message_versions.entities``) parsed; None when unreadable."""
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except ValueError:
+            return None
+    return value
+
+
+def _raw_entities(raw_data: object) -> object:
+    """The ``entities`` of a ``raw_data`` blob (JSON text or dict); None when it has none."""
+    parsed = _json_entities(raw_data)
+    return parsed.get("entities") if isinstance(parsed, dict) else None
 
 
 # ========== Reaction helpers (module level: no adapter state) ==========

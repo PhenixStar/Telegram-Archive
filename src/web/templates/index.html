@@ -968,6 +968,51 @@
             user-select: text;
         }
         .tg-mention { color: var(--tg-accent, #60a5fa); }
+        /* A custom emoji: a square 1.25 times the text's emoji size, sitting on
+           the text line. The fallback character is real text under the picture,
+           so selection and copy give the character; it turns invisible only once
+           the picture has drawn (is-ready, or a .tgs canvas exists), and comes
+           back if it fails (is-failed). */
+        .custom-emoji {
+            display: inline-block;
+            position: relative;
+            width: 1.25em;
+            height: 1.25em;
+            vertical-align: -0.2em;
+            line-height: 1.25em;
+            text-align: center;
+        }
+        .custom-emoji-text {
+            display: inline-block;
+            width: 100%;
+            overflow: hidden;
+            white-space: nowrap;
+        }
+        .custom-emoji.is-ready > .custom-emoji-text,
+        .custom-emoji:has(> .custom-emoji-picture canvas) > .custom-emoji-text {
+            opacity: 0;
+        }
+        /* Two selectors: the bubble's own img and video rules must not size the picture. */
+        .custom-emoji > .custom-emoji-picture,
+        .message-bubble .custom-emoji > .custom-emoji-picture {
+            display: block;
+            position: absolute;
+            inset: 0;
+            width: 100%;
+            height: 100%;
+            max-width: none;
+            margin: 0;
+            border-radius: 0;
+            object-fit: contain;
+            pointer-events: none;
+            opacity: 0;
+        }
+        .custom-emoji.is-ready > .custom-emoji-picture,
+        .custom-emoji > .custom-emoji-picture:has(canvas) {
+            opacity: 1;
+        }
+        .custom-emoji.is-failed > .custom-emoji-picture { display: none; }
+        .custom-emoji.is-failed > .custom-emoji-text { opacity: 1; }
         [data-theme^="light"] .tg-code,
         [data-theme^="light"] .tg-pre { background: rgba(0, 0, 0, 0.08); }
         [data-theme^="light"] .tg-blockquote { background: rgba(0, 0, 0, 0.04); }
@@ -2655,7 +2700,7 @@
                                             class="inline-flex items-center gap-1 px-2 py-1 rounded-full transition"
                                             :style="isOwnMessage(msg) ? { background: 'rgba(255,255,255,0.12)' } : { background: 'rgba(0,0,0,0.2)' }"
                                             :title="reaction.count > 1 ? `${reaction.count} reactions` : '1 reaction'">
-                                            <span class="text-sm">{{ formatReactionEmoji(reaction.emoji) }}</span>
+                                            <span class="text-sm" v-html="reactionEmojiHtml(reaction.emoji)"></span>
                                             <span v-if="reaction.count > 1" class="text-[11px] font-medium opacity-80">{{ reaction.count }}</span>
                                         </div>
                                     </div>
@@ -7502,6 +7547,7 @@
                 
                 // Subscribe to WebSocket updates when chat changes
                 watch(selectedChat, (newChat, oldChat) => {
+                    forgetUnreadyCustomEmoji()
                     if (ws && ws.readyState === WebSocket.OPEN) {
                         // Unsubscribe from old chat
                         if (oldChat) {
@@ -9450,14 +9496,209 @@
                     if (e.key === 'Escape') closeVersionsPanel()
                 }
 
-                const formatReactionEmoji = (emoji) => {
-                    // Handle custom emojis (stored as custom_documentId)
-                    if (emoji && emoji.startsWith('custom_')) {
-                        // For custom emojis, show a placeholder or try to extract emoji
-                        // In the future, we could load the actual sticker/emoji
-                        return '🎭'
+                // Custom (premium) emoji, drawn the way Telegram's Web A draws them:
+                // the fallback character stays in the page as real text, so
+                // selection, copy and screen readers get it, and the picture sits
+                // over it, hidden from assistive technology. The character turns
+                // invisible only once the picture is drawn, so anything that never
+                // loads keeps the character. A document id is above 2**53: it stays
+                // a decimal string here and never passes through Number(). A
+                // reaction carries it in its stored name (custom_<id>); text gets it
+                // from /api/chats/{id}/custom-emoji by message and entity offset,
+                // because the messages API sends it as a JSON number, which rounds.
+                const customEmojiInfo = ref({})
+                // `${chat}:${message}:${edit_date}` -> { "<offset>": "<id>" }, or null while asked.
+                const customEmojiText = ref({})
+                const CUSTOM_EMOJI_BATCH = 100
+                const CUSTOM_EMOJI_MESSAGE_BATCH = 200
+                const CUSTOM_EMOJI_ID_RE = /^\d{1,19}$/
+                const UNKNOWN_CUSTOM_EMOJI = { kind: null, alt: null, text_color: false, ready: false }
+                // Collects what one render noted and asks once, after the render,
+                // in slices of `size`. Each key is asked once until forgotten.
+                const createCustomEmojiBatcher = ({ size, request, schedule }) => {
+                    const requested = new Set()
+                    let queue = []
+                    let scheduled = false
+                    const flush = () => {
+                        scheduled = false
+                        const keys = queue
+                        queue = []
+                        for (let i = 0; i < keys.length; i += size) request(keys.slice(i, i + size))
                     }
+                    return {
+                        note(key) {
+                            if (requested.has(key)) return
+                            requested.add(key)
+                            queue.push(key)
+                            if (!scheduled) {
+                                scheduled = true
+                                schedule(flush)
+                            }
+                        },
+                        forget(key) { requested.delete(key) },
+                    }
+                }
+                const mergeCustomEmojiInfo = (ids, answer) => {
+                    const next = { ...customEmojiInfo.value }
+                    for (const id of ids) next[id] = (answer && answer[id]) || UNKNOWN_CUSTOM_EMOJI
+                    customEmojiInfo.value = next
+                }
+                // Keys of a request that failed (a network error, an expired
+                // session): asked again on the next chat change.
+                const failedCustomEmoji = new Set()
+                const customEmojiBatcher = createCustomEmojiBatcher({
+                    size: CUSTOM_EMOJI_BATCH,
+                    schedule: (fn) => setTimeout(fn, 0),
+                    request: async (ids) => {
+                        try {
+                            const res = await fetch(`/api/custom-emoji?ids=${ids.join(',')}`, { credentials: 'same-origin' })
+                            if (!res.ok) throw new Error(`custom emoji answered ${res.status}`)
+                            mergeCustomEmojiInfo(ids, await res.json())
+                        } catch (e) {
+                            for (const id of ids) failedCustomEmoji.add(id)
+                        }
+                    },
+                })
+                const noteCustomEmoji = (id) => {
+                    if (typeof id === 'string' && CUSTOM_EMOJI_ID_RE.test(id) && !customEmojiInfo.value[id]) customEmojiBatcher.note(id)
+                }
+                // Text lookups go per chat: a key is `${chat}:${message}:${edit_date}`,
+                // so an edit (new offsets) asks again.
+                const failedCustomEmojiText = new Set()
+                const customEmojiTextBatcher = createCustomEmojiBatcher({
+                    size: CUSTOM_EMOJI_MESSAGE_BATCH,
+                    schedule: (fn) => setTimeout(fn, 0),
+                    request: (keys) => {
+                        const byChat = new Map()
+                        for (const key of keys) {
+                            const [chat, message] = key.split(':')
+                            if (!byChat.has(chat)) byChat.set(chat, [])
+                            byChat.get(chat).push({ key, message })
+                        }
+                        for (const [chat, items] of byChat) {
+                            const ids = [...new Set(items.map(item => item.message))]
+                            fetch(`/api/chats/${chat}/custom-emoji?message_ids=${ids.join(',')}`, { credentials: 'same-origin' })
+                                .then(res => {
+                                    if (!res.ok) throw new Error(`custom emoji answered ${res.status}`)
+                                    return res.json()
+                                })
+                                .then(answer => {
+                                    const emoji = answer?.emoji || {}
+                                    mergeCustomEmojiInfo(Object.keys(emoji), emoji)
+                                    // Ids the archive does not name yet: asked as unknown,
+                                    // so a chat change asks again.
+                                    const next = { ...customEmojiText.value }
+                                    for (const item of items) {
+                                        const offsets = answer?.messages?.[item.message] || {}
+                                        next[item.key] = offsets
+                                        for (const id of Object.values(offsets)) {
+                                            if (!emoji[id] && !customEmojiInfo.value[id]) mergeCustomEmojiInfo([id], null)
+                                        }
+                                    }
+                                    customEmojiText.value = next
+                                })
+                                .catch(() => {
+                                    for (const item of items) failedCustomEmojiText.add(item.key)
+                                })
+                        }
+                    },
+                })
+                // The exact ids of a message's custom emoji ({ "<offset>": "<id>" }),
+                // or null until they arrive (the characters show meanwhile).
+                const customEmojiOffsets = (msg) => {
+                    const chat = msg?.chat_id ?? selectedChat.value?.id
+                    if (chat == null || msg?.id == null) return null
+                    const key = `${chat}:${msg.id}:${msg.edit_date || ''}`
+                    const known = customEmojiText.value[key]
+                    if (known) return known
+                    customEmojiTextBatcher.note(key)
+                    return null
+                }
+                // On a chat change, what is not drawn yet is asked again: the
+                // backup may have fetched it meanwhile.
+                const forgetUnreadyCustomEmoji = () => {
+                    for (const id of failedCustomEmoji) customEmojiBatcher.forget(id)
+                    failedCustomEmoji.clear()
+                    for (const key of failedCustomEmojiText) customEmojiTextBatcher.forget(key)
+                    failedCustomEmojiText.clear()
+                    const next = {}
+                    for (const [id, info] of Object.entries(customEmojiInfo.value)) {
+                        if (info && info.ready) next[id] = info
+                        else customEmojiBatcher.forget(id)
+                    }
+                    customEmojiInfo.value = next
+                }
+                // Escaped without the DOM: the result goes through v-html.
+                const escapeEmojiText = (text) => String(text ?? '')
+                    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+                    .replace(/"/g, '&quot;').replace(/'/g, '&#39;')
+                // One custom emoji: the fallback character, and over it the picture
+                // (an <img>, a muted looping <video> or a .tgs sticker player) when
+                // the archive holds the file and this browser can draw it; otherwise
+                // the character alone. An emoji Telegram tints with the text colour
+                // shows its character: the untinted picture is often unreadable.
+                const customEmojiHtml = (id, fallbackHtml) => {
+                    if (typeof id !== 'string' || !CUSTOM_EMOJI_ID_RE.test(id)) return fallbackHtml
+                    const info = customEmojiInfo.value[id]
+                    if (!info || !info.ready || info.text_color) return fallbackHtml
+                    const kind = info.kind
+                    if (kind === 'tgs' ? !stickerSupport.tgs : kind === 'webm' ? !stickerSupport.webm : kind !== 'image') return fallbackHtml
+                    const src = `/media/emoji/${id}`
+                    let picture
+                    if (kind === 'image') {
+                        picture = `<img class="custom-emoji-picture" src="${src}" alt="" aria-hidden="true" draggable="false" decoding="async">`
+                    } else if (kind === 'webm') {
+                        // The GIF observer loads it near the screen and plays it while
+                        // shown; under reduced motion (sticker-video) it holds its first frame.
+                        picture = `<video class="custom-emoji-picture gif-video sticker-video" data-src="${src}" muted loop playsinline disablepictureinpicture preload="none" aria-hidden="true"></video>`
+                    } else {
+                        // The sticker player (syncStickers) draws it; the character
+                        // hides once its canvas exists (CSS :has).
+                        picture = `<span class="custom-emoji-picture tgs-sticker" data-src="${src}" aria-hidden="true"></span>`
+                    }
+                    return `<span class="custom-emoji" data-emoji-id="${id}"><span class="custom-emoji-text">${fallbackHtml}</span>${picture}</span>`
+                }
+                // A picture reports it is drawn (load, loadeddata): the character
+                // under it turns invisible. A failure brings it back for good.
+                const onCustomEmojiEvent = (event) => {
+                    const el = event.target
+                    if (!el?.classList?.contains('custom-emoji-picture')) return
+                    const box = el.closest('.custom-emoji')
+                    if (!box) return
+                    if (event.type === 'load' || event.type === 'loadeddata') {
+                        if (!box.classList.contains('is-failed')) box.classList.add('is-ready')
+                    } else {
+                        box.classList.remove('is-ready')
+                        box.classList.add('is-failed')
+                    }
+                }
+                // Capture phase: load, error and stickerfail do not bubble.
+                for (const type of ['load', 'loadeddata', 'error', 'stickerfail']) document.addEventListener(type, onCustomEmojiEvent, true)
+                // A custom emoji's .tgs player and video join the sticker and GIF
+                // observers once its info arrives (the message list did not change).
+                watch([customEmojiInfo, customEmojiText], () => nextTick(() => {
+                    if (!gifObserver) setupGifObserver()
+                    document.querySelectorAll('.custom-emoji .gif-video').forEach(video => gifObserver.observe(video))
+                    syncStickers()
+                }))
+
+                // The text of a reaction's emoji. A custom emoji (stored as
+                // custom_<document id>) reads as the emoji Telegram gives as its
+                // meaning once the archive knows it, and as 🎭 until then.
+                const formatReactionEmoji = (emoji) => {
+                    if (emoji && emoji.startsWith('custom_')) return customEmojiInfo.value[emoji.slice(7)]?.alt || '🎭'
                     return emoji || '👍'
+                }
+                // The HTML of a reaction chip's emoji: a custom emoji is drawn over
+                // its character (customEmojiHtml), any other is its text. Each
+                // custom emoji keeps its own chip: the stored name holds its id.
+                const reactionEmojiHtml = (emoji) => {
+                    if (typeof emoji === 'string' && emoji.startsWith('custom_')) {
+                        const id = emoji.slice(7)
+                        noteCustomEmoji(id)
+                        return customEmojiHtml(id, escapeEmojiText(formatReactionEmoji(emoji)))
+                    }
+                    return escapeEmojiText(formatReactionEmoji(emoji))
                 }
 
                 const formatLastBackupTime = (timeStr, tz, timeSource) => {
@@ -10468,7 +10709,7 @@
                 // literal, and a link's label must not be re-linkified or search-highlighted.
                 const ESCAPE_ONLY_ENTITY_TYPES = new Set(['code', 'pre', 'url', 'text_url'])
 
-                const wrapEntity = (node, inner, text) => {
+                const wrapEntity = (node, inner, text, options = {}) => {
                     switch (node.type) {
                         case null: return inner
                         case 'bold': return `<strong>${inner}</strong>`
@@ -10504,8 +10745,16 @@
                             const raw = text.slice(node.offset, node.end)
                             return `<a href="#" class="tg-mention tag-link" data-tag="${escapeAttr(raw)}">${inner}</a>`
                         }
+                        case 'custom_emoji': {
+                            // Its picture over its fallback character (customEmojiHtml),
+                            // addressed by the exact id looked up for this offset.
+                            const id = options.emojiIds?.[String(node.offset)]
+                            if (!id) return inner
+                            noteCustomEmoji(id)
+                            return customEmojiHtml(id, inner)
+                        }
                         default:
-                            // Unknown/unsupported entity type (e.g. bot_command, custom_emoji):
+                            // Unknown/unsupported entity type (e.g. bot_command):
                             // degrade to plain rendered text, no wrapper.
                             return inner
                     }
@@ -10514,7 +10763,8 @@
                 // Builds a proper nesting forest out of a flat, possibly-overlapping entity
                 // list, then renders it depth-first. A partially-overlapping entity is clipped
                 // to its open parent's end so the output is always well-formed HTML.
-                const renderEntityHtml = (text, entityList, highlight) => {
+                // `options.emojiIds` ({ "<offset>": "<document id>" }) draws custom emoji.
+                const renderEntityHtml = (text, entityList, highlight, options = {}) => {
                     const len = text.length
                     const valid = entityList
                         .filter(e => e && Number.isInteger(e.offset) && Number.isInteger(e.length)
@@ -10542,7 +10792,7 @@
                             cursor = child.end
                         }
                         if (cursor < node.end) inner += renderLeaf(text.slice(cursor, node.end), escapeHere)
-                        return wrapEntity(node, inner, text)
+                        return wrapEntity(node, inner, text, options)
                     }
                     return renderNode(root, false)
                 }
@@ -10561,7 +10811,9 @@
                         return linkifyText(msg?.text, highlight)
                     }
                     try {
-                        return renderEntityHtml(rawText, entities, highlight)
+                        const hasCustomEmoji = entities.some(e => e && e.type === 'custom_emoji')
+                        const emojiIds = hasCustomEmoji ? customEmojiOffsets(msg) : null
+                        return renderEntityHtml(rawText, entities, highlight, { emojiIds })
                     } catch (e) {
                         return linkifyText(msg?.text, highlight)  // malformed payload: degrade to today's output
                     }
@@ -11401,6 +11653,7 @@
                     formatMessageVersionDate,
                     formatLastBackupTime,
                     formatReactionEmoji,
+                    reactionEmojiHtml,
                     getMediaUrl,
                     getVideoThumbUrl,
                     videoStillUrl,
