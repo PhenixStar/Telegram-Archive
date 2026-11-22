@@ -133,6 +133,24 @@ def _thumb_path(
     return media_root / ".thumbs" / str(size) / folder / f"{stem}{ext}"
 
 
+def cached_thumbnail_paths(media_root: Path, relative_path: str) -> list[Path]:
+    """Every cache file the viewer may hold for the media file at ``relative_path``.
+
+    ``relative_path`` is the file's path under ``media_root`` with ``/``
+    separators (``folder/filename``, as the thumbnail and LQIP routes take it).
+    Covers each thumbnail size and the LQIP placeholder; paths that would leave
+    ``{media_root}/.thumbs`` are left out. The files need not exist.
+    """
+    folder, _, filename = relative_path.strip("/").rpartition("/")
+    if not filename:
+        return []
+    stem = Path(filename).stem
+    candidates = [_thumb_path(media_root, size, folder, filename) for size in sorted(ALLOWED_SIZES)]
+    candidates.append(media_root / ".thumbs" / "lqip" / folder / f"{stem}.b64")
+    thumbs_root = (media_root / ".thumbs").resolve()
+    return [path for path in candidates if path.resolve().is_relative_to(thumbs_root)]
+
+
 def _validate_traversal(media_root: Path, folder: str, filename: str) -> tuple[Path, Path] | None:
     """Resolve source path and verify it stays inside media_root.
 
