@@ -51,6 +51,13 @@ class TestCreateParser(unittest.TestCase):
         self.assertEqual(args.chat_id, 123)
         self.assertEqual(args.start_date, "2025-01-01")
         self.assertEqual(args.end_date, "2025-12-31")
+        self.assertIsNone(args.changed_since)
+
+    def test_parser_export_takes_changed_since(self):
+        """``export --changed-since`` keeps the raw value for the exporter to parse."""
+        parser = create_parser()
+        args = parser.parse_args(["export", "-o", "out.json", "--changed-since", "2026-06-01T03:59:55Z"])
+        self.assertEqual(args.changed_since, "2026-06-01T03:59:55Z")
 
     def test_parser_has_stats_command(self):
         """Parser recognizes 'stats' subcommand."""

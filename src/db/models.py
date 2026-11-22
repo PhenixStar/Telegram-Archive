@@ -136,6 +136,10 @@ class Message(Base):
         Index("idx_messages_reply_to", "chat_id", "reply_to_msg_id"),
         # v6.2.0: Index for topic message lookups in forum chats
         Index("idx_messages_topic", "chat_id", "reply_to_top_id"),
+        # 027: ``export --changed-since`` seeks the messages stored or deleted
+        # at or after a time; What changed reads deletions newest first.
+        Index("idx_messages_created_at", "created_at"),
+        Index("idx_messages_deleted_at", "deleted_at"),
     )
 
 
@@ -186,6 +190,8 @@ class MessageVersion(Base):
         UniqueConstraint("change_hash", name="uq_message_versions_change_hash"),
         Index("idx_message_versions_message_date", "chat_id", "message_id", "date"),
         Index("idx_message_versions_message_captured", "chat_id", "message_id", "captured_at"),
+        # 027: ``export --changed-since`` and What changed seek versions by when they were kept.
+        Index("idx_message_versions_captured_at", "captured_at"),
     )
 
 
@@ -334,6 +340,8 @@ class MediaVersion(Base):
             ondelete="CASCADE",
         ),
         Index("idx_media_versions_message", "chat_id", "message_id"),
+        # 027: ``export --changed-since`` and What changed seek the media replaced at or after a time.
+        Index("ix_media_versions_captured_at", "captured_at"),
     )
 
 
@@ -377,6 +385,8 @@ class MessageSnapshot(Base):
             ondelete="CASCADE",
         ),
         Index("idx_message_snapshots_message", "chat_id", "message_id"),
+        # 027: ``export --changed-since`` seeks the states observed at or after a time.
+        Index("ix_message_snapshots_observed_at", "observed_at"),
     )
 
 
@@ -459,6 +469,8 @@ class ReactionHistory(Base):
             ondelete="CASCADE",
         ),
         Index("ix_reaction_history_message", "chat_id", "message_id"),
+        # 027: ``export --changed-since`` seeks the states observed at or after a time.
+        Index("ix_reaction_history_observed_at", "observed_at"),
         # Drops only, newest first, for a future "what changed" feed: the
         # partial index never holds the far more common increases.
         Index(

@@ -56,7 +56,8 @@
 - **Keyboard shortcuts** — j/k navigation, arrow keys, Space/PageDown scrolling, Esc to close lightbox
 - **Context menus** — Right-click on messages for copy, permalink, delete actions
 - **Message permalinks** — Shareable deep links (`#/chat/{id}/msg/{id}`) to specific messages
-- **JSON export** — Download chat history with date range filters
+- **JSON / CSV export** — Download chat history with date range filters. Every message says whether it was deleted (`is_deleted`, `deleted_at`) or edited (`edit_date`), lists its media (`media`) and every earlier text and media the archive kept (`versions`); `changed_since` exports only the messages that changed since a time, old ones included
+- **What changed** — One feed of the deletions, edits, replaced media and (opt-in) reactions taken back the archive kept, for every chat or just the open one; paged losslessly with `next_cursor`
 
 ### 🔒 Security & Privacy
 - **Multi-user access control** — Master account + DB-backed viewer accounts with per-user chat whitelists
@@ -493,6 +494,9 @@ telegram-archive --data-dir ./data backup
 
 # Export to JSON
 telegram-archive --data-dir ./data export -o backup.json -s 2024-01-01 -e 2024-12-31
+
+# Export only what changed since the last run (edits, deletions, reactions on old messages too)
+telegram-archive --data-dir ./data export -o changes.json --changed-since 2026-06-01T03:59:55Z
 ```
 
 #### Option 2: Run directly without installation
@@ -537,6 +541,9 @@ docker compose exec telegram-backup python -m src export -o backup.json
 # Export date range
 docker compose exec telegram-backup python -m src export -o backup.json -s 2024-01-01 -e 2024-12-31
 
+# Export only the messages whose archive record changed since a time (ISO 8601; no offset = UTC)
+docker compose exec telegram-backup python -m src export -o changes.json --changed-since 2026-06-01T03:59:55Z
+
 # Manual backup run (one-time)
 docker compose exec telegram-backup python -m src backup
 
@@ -555,6 +562,19 @@ docker compose exec -it telegram-backup python -m src auth
 - or the configuration is invalid, the database cannot be read, or the schedule is not a valid cron string. Then it prints `Status failed: <error>` on stderr.
 
 Otherwise it exits 0. `--json` prints the payload with `healthy`, `problems` and `schedule` added; log lines go to stderr, so stdout holds only the JSON. The statistics are also recalculated by the viewer (daily and on demand), so a recalculation after a failed run hides that failure until the next run starts.
+
+### Export format
+
+Both exports, the viewer's `GET /api/chats/{chat_id}/export` and `export -o FILE`, read every message with its media and kept history from one snapshot of the archive. Every key they wrote before keeps its meaning; these are added:
+
+- Each message has `media`, its current media as a list of `media_id`, `type`, `file_name`, `file_size`, `mime_type`, `width`, `height` and `duration` (no file path), and `versions`, every earlier version the archive kept, oldest first, whatever its date: `text`, `date`, `captured_at`, `source`, `entities`, `rich_message` and `media`, the earlier media an edit replaced. Earlier media with no text version of its moment is its own entry, with `text` null and `media_only` true.
+- The viewer's JSON gains `is_deleted`, `deleted_at` and `edit_date` on each message (the CLI file already had them). The flat `message_versions` list stays in both files for existing readers; each message's `versions` is the complete one.
+- The CLI's `statistics` gain `total_kept_versions`, `total_media` and `total_deleted_messages`; `total_message_versions` still counts the flat list.
+- The CSV keeps its first six columns (`id`, `date`, `sender_name`, `text`, `media_type`, `media_file`, one row per current media of a message) and appends `media_id`, `is_deleted`, `deleted_at`, `edit_date` and `earlier_versions` (how many versions were kept). Earlier media is in the JSON only.
+
+`--changed-since TIMESTAMP` (CLI) and `changed_since` (viewer) keep only the messages whose archive record changed at or after that time: first stored, deleted, an earlier text or media kept, a later poll or preview state, or a new reaction state. Each kept message carries its whole history. ISO 8601: `Z` or an offset converts to UTC, a time with neither is UTC, a bare date is its midnight. It narrows the chat and date filters, never widens them, and is recorded under `filters.changed_since`. Changes written into the message row itself (a pin, a late media download) do not select a message, so run a full export now and then. For a schedule, start each run from the previous run's start time minus a few seconds and keep the newest copy of a message by (`chat_id`, `id`).
+
+`GET /api/changes` lists `deleted`, `edited` and `media_replaced` rows newest first, and `reaction` rows (reactions taken back) with `reactions=true`; `chat_id` narrows it to one chat (403 outside the viewer's chats). Pass `next_cursor` back as `cursor` until it is null to walk every row exactly once, however many share a timestamp; `before`/`next_before` still work but skip rows that share the boundary date.
 
 ## Data Storage
 

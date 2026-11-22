@@ -113,9 +113,11 @@ class TestGetMessagesForExportDateRange:
 
 
 def _fake_messages(*rows):
-    async def gen(chat_id, include_media=False, date_from=None, date_to=None):
+    """Stands in for ``iter_messages_for_export_with_history``."""
+
+    async def gen(chat_id, *, date_from=None, date_to=None, changed_since=None, with_file=False):
         for row in rows:
-            yield dict(row)
+            yield {"media": [], "versions": [], **row}
 
     return gen
 
@@ -147,7 +149,7 @@ def export_client():
 
     db = AsyncMock()
     db.get_chat_by_id = AsyncMock(return_value={"id": -1001, "type": "channel", "title": "Chat A", "username": None})
-    db.get_messages_for_export = _fake_messages({"id": 1, "date": "2026-01-01T00:00:00", "text": "hi"})
+    db.iter_messages_for_export_with_history = _fake_messages({"id": 1, "date": "2026-01-01T00:00:00", "text": "hi"})
     db.iter_message_versions_for_export = _fake_versions()
     deps.db = db
     deps.config = main_mod.config
@@ -197,8 +199,8 @@ class TestExportChatDateRange:
         set_user(UserContext(username="m", role="master", allowed_chat_ids=None))
         calls = []
 
-        def gen(chat_id, include_media=False, date_from=None, date_to=None):
-            calls.append((chat_id, include_media, date_from, date_to))
+        def gen(chat_id, *, date_from=None, date_to=None, changed_since=None, with_file=False):
+            calls.append((chat_id, with_file, date_from, date_to))
 
             async def _empty():
                 return
@@ -206,7 +208,7 @@ class TestExportChatDateRange:
 
             return _empty()
 
-        deps.db.get_messages_for_export = gen
+        deps.db.iter_messages_for_export_with_history = gen
         resp = client.get("/api/chats/-1001/export?format=csv&date_from=2026-01-01&date_to=2026-01-31")
         assert resp.status_code == 200
         assert calls == [(-1001, True, datetime(2026, 1, 1), datetime(2026, 1, 31))]
