@@ -2621,13 +2621,21 @@
                                         </div>
                                     </div>
 
-                                    <!-- Enrichment text: OCR / Translation -->
+                                    <!-- Transcript button: every file with sound; voice notes keep theirs in the context menu -->
+                                    <button v-if="msg.media?.type !== 'voice' && canTranscribe(msg)" type="button"
+                                        @click.stop="transcribeOneVoiceNote(msg)" :disabled="msg._transcribing"
+                                        class="mt-1 inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded hover:opacity-80"
+                                        style="color: var(--tg-accent); border: 1px solid var(--tg-border);">
+                                        <i :class="msg._transcribing ? 'fas fa-spinner fa-spin' : 'fas fa-language'" style="font-size: 9px;"></i>
+                                        {{ msg._transcribing ? 'Transcribing...' : 'Transcribe' }}
+                                    </button>
+                                    <!-- Enrichment text: OCR / Translation / Transcript -->
                                     <div v-if="msg.ocr_text && !msg.ocr_text.startsWith('[Translation') || (msg.ocr_text && msg.ocr_text.startsWith('[Translation') && !msg.ocr_text.endsWith('≡'))" class="mt-1.5 px-2 py-1.5 rounded text-xs" style="background: var(--tg-hover); border-left: 2px solid var(--tg-accent);">
                                         <div class="flex items-center gap-1 mb-0.5" style="color: var(--tg-accent);">
-                                            <i :class="msg.ocr_text.startsWith('[Translation') ? 'fas fa-language' : 'fas fa-eye'" class="text-[10px]"></i>
-                                            <span class="font-medium">{{ msg.ocr_text.startsWith('[Translation') ? 'Translation' : 'OCR' }}</span>
+                                            <i :class="msg.ocr_text.startsWith('[Translation') ? 'fas fa-language' : msg.ocr_text.startsWith('[Voice') ? 'fas fa-microphone-alt' : 'fas fa-eye'" class="text-[10px]"></i>
+                                            <span class="font-medium">{{ msg.ocr_text.startsWith('[Translation') ? 'Translation' : msg.ocr_text.startsWith('[Voice') ? 'Transcript' : 'OCR' }}</span>
                                         </div>
-                                        <div style="color: var(--tg-muted);">{{ msg.ocr_text.replace(/^\[Translation → \w+\]\s*/, '').replace(/^\[Voice.*?\]\s*/, '') }}</div>
+                                        <div :class="msg.ocr_text.startsWith('[Voice') ? 'whitespace-pre-wrap' : ''" style="color: var(--tg-muted);">{{ msg.ocr_text.replace(/^\[Translation → \w+\]\s*/, '').replace(/^\[Voice.*?\]\s*/, '') }}</div>
                                     </div>
 
                                     <!-- AI annotation -->
@@ -4022,7 +4030,58 @@
                                         </label>
                                         <span class="text-xs" style="color: var(--tg-muted);">Enable auto-transcription</span>
                                     </div>
+                                    <div>
+                                        <label class="text-[10px] block mb-0.5" style="color: var(--tg-muted);">Provider</label>
+                                        <!-- Voicebox is the fork's own endpoint and the default; the others are opt-in. -->
+                                        <select v-model="aiConfig.transcription.provider" @change="aiConfigDirty = true" class="w-full rounded-lg px-3 py-1.5 text-xs outline-none" style="background: var(--tg-sidebar); color: var(--tg-text); border: 1px solid var(--tg-border);">
+                                            <option value="voicebox">Voicebox / Whisper (/transcribe/file)</option>
+                                            <option value="openai">OpenAI-compatible (/v1/audio/transcriptions)</option>
+                                            <option value="akou">akou (job API, speaker labels)</option>
+                                        </select>
+                                    </div>
                                     <input v-model="aiConfig.transcription.api_url" @input="aiConfigDirty = true" placeholder="http://localhost:8080" class="w-full rounded-lg px-3 py-2 text-sm outline-none" style="background: var(--tg-sidebar); color: var(--tg-text); border: 1px solid var(--tg-border);">
+                                    <div v-if="aiConfig.transcription.provider !== 'voicebox'" class="grid grid-cols-2 gap-2">
+                                        <div>
+                                            <label class="text-[10px] block mb-0.5" style="color: var(--tg-muted);">API key</label>
+                                            <input v-model="aiConfig.transcription.api_key" @input="aiConfigDirty = true" type="password" autocomplete="off" :placeholder="aiConfig.transcription.api_key_set ? '(saved, leave empty to keep)' : 'optional'" class="w-full rounded-lg px-3 py-1.5 text-xs outline-none" style="background: var(--tg-sidebar); color: var(--tg-text); border: 1px solid var(--tg-border);">
+                                        </div>
+                                        <div v-if="aiConfig.transcription.provider === 'openai'">
+                                            <label class="text-[10px] block mb-0.5" style="color: var(--tg-muted);">Model</label>
+                                            <input v-model="aiConfig.transcription.model" @input="aiConfigDirty = true" placeholder="whisper-1" class="w-full rounded-lg px-3 py-1.5 text-xs outline-none" style="background: var(--tg-sidebar); color: var(--tg-text); border: 1px solid var(--tg-border);">
+                                        </div>
+                                        <div v-else>
+                                            <label class="text-[10px] block mb-0.5" style="color: var(--tg-muted);">Preset</label>
+                                            <select v-model="aiConfig.transcription.preset" @change="aiConfigDirty = true" class="w-full rounded-lg px-3 py-1.5 text-xs outline-none" style="background: var(--tg-sidebar); color: var(--tg-text); border: 1px solid var(--tg-border);">
+                                                <option v-for="p in ['auto', 'lite', 'fast', 'best', 'fusion']" :key="p" :value="p">{{ p }}</option>
+                                            </select>
+                                        </div>
+                                        <div>
+                                            <label class="text-[10px] block mb-0.5" style="color: var(--tg-muted);">Language hint</label>
+                                            <input v-model="aiConfig.transcription.language" @input="aiConfigDirty = true" placeholder="auto (e.g. en, tl)" class="w-full rounded-lg px-3 py-1.5 text-xs outline-none" style="background: var(--tg-sidebar); color: var(--tg-text); border: 1px solid var(--tg-border);">
+                                        </div>
+                                        <label v-if="aiConfig.transcription.provider === 'akou'" class="flex items-center gap-2 text-xs mt-4" style="color: var(--tg-muted);">
+                                            <input type="checkbox" v-model="aiConfig.transcription.diarize" @change="aiConfigDirty = true">
+                                            Label speakers
+                                        </label>
+                                    </div>
+                                    <div>
+                                        <label class="text-[10px] block mb-0.5" style="color: var(--tg-muted);">Transcribe ahead of time (others on demand)</label>
+                                        <div class="flex flex-wrap gap-3 text-xs" style="color: var(--tg-muted);">
+                                            <label v-for="t in TRANSCRIBABLE_TYPES" :key="t" class="flex items-center gap-1">
+                                                <input type="checkbox" :checked="transcriptionTypeOn(t)" @change="toggleTranscriptionType(t)"> {{ t }}
+                                            </label>
+                                        </div>
+                                    </div>
+                                    <div class="grid grid-cols-2 gap-2">
+                                        <div>
+                                            <label class="text-[10px] block mb-0.5" style="color: var(--tg-muted);">Priority chat IDs (in order)</label>
+                                            <input v-model="aiConfig.transcription.priority_chat_ids" @input="aiConfigDirty = true" placeholder="-100123, 456" class="w-full rounded-lg px-3 py-1.5 text-xs outline-none" style="background: var(--tg-sidebar); color: var(--tg-text); border: 1px solid var(--tg-border);">
+                                        </div>
+                                        <div>
+                                            <label class="text-[10px] block mb-0.5" style="color: var(--tg-muted);">Max upload MB (0 = no limit)</label>
+                                            <input v-model="aiConfig.transcription.max_upload_mb" @input="aiConfigDirty = true" type="number" min="0" class="w-full rounded-lg px-3 py-1.5 text-xs outline-none" style="background: var(--tg-sidebar); color: var(--tg-text); border: 1px solid var(--tg-border);">
+                                        </div>
+                                    </div>
                                     <div class="grid grid-cols-2 gap-2">
                                         <div>
                                             <label class="text-[10px] block mb-0.5" style="color: var(--tg-muted);">Rate limit/sec</label>
@@ -5065,7 +5124,7 @@
                     chat: { provider: 'local', api_url: '', api_key: '', model_name: '', fallback_url: '', fallback_model: '' },
                     embedding: { api_url: '', model_name: '' },
                     tts: { api_url: '', model_name: '' },
-                    transcription: { api_url: '', enabled: true, rate_limit: '2', batch_size: '50' },
+                    transcription: { api_url: '', enabled: true, rate_limit: '2', batch_size: '50', provider: 'voicebox', api_key: '', api_key_set: false, model: '', preset: 'auto', language: '', diarize: false, types: 'voice', priority_chat_ids: '', max_upload_mb: '500' },
                     translation: { api_url: '', model_name: '', target_lang: 'en', enabled: true, rate_limit: '2', batch_size: '20', fallback_url: '', fallback_model: '' },
                     vault: { api_url: '', api_token: '', api_token_set: false, enabled: false },
                     system_prompt: '',
@@ -5137,6 +5196,15 @@
                                 aiConfig.transcription.enabled = !!data.transcription.enabled
                                 aiConfig.transcription.rate_limit = data.transcription.rate_limit || '2'
                                 aiConfig.transcription.batch_size = data.transcription.batch_size || '50'
+                                aiConfig.transcription.provider = data.transcription.provider || 'voicebox'
+                                aiConfig.transcription.api_key_set = !!data.transcription.api_key_set
+                                aiConfig.transcription.model = data.transcription.model || ''
+                                aiConfig.transcription.preset = data.transcription.preset || 'auto'
+                                aiConfig.transcription.language = data.transcription.language || ''
+                                aiConfig.transcription.diarize = !!data.transcription.diarize
+                                aiConfig.transcription.types = data.transcription.types || 'voice'
+                                aiConfig.transcription.priority_chat_ids = data.transcription.priority_chat_ids || ''
+                                aiConfig.transcription.max_upload_mb = String(data.transcription.max_upload_mb ?? '500')
                             }
                             if (data.translation) {
                                 aiConfig.translation.api_url = data.translation.api_url || ''
@@ -5312,6 +5380,16 @@
                     payload['ai.transcription.enabled'] = aiConfig.transcription.enabled ? 'true' : 'false'
                     payload['ai.transcription.rate_limit'] = aiConfig.transcription.rate_limit || '2'
                     payload['ai.transcription.batch_size'] = aiConfig.transcription.batch_size || '50'
+                    payload['ai.transcription.provider'] = aiConfig.transcription.provider || 'voicebox'
+                    payload['ai.transcription.model'] = aiConfig.transcription.model || ''
+                    payload['ai.transcription.preset'] = aiConfig.transcription.preset || 'auto'
+                    payload['ai.transcription.language'] = (aiConfig.transcription.language || '').trim()
+                    payload['ai.transcription.diarize'] = aiConfig.transcription.diarize ? 'true' : 'false'
+                    payload['ai.transcription.types'] = aiConfig.transcription.types || 'voice'
+                    payload['ai.transcription.priority_chat_ids'] = (aiConfig.transcription.priority_chat_ids || '').trim()
+                    payload['ai.transcription.max_upload_mb'] = String(aiConfig.transcription.max_upload_mb ?? '500')
+                    // The key is never sent back to the browser: only a typed one is saved.
+                    if (aiConfig.transcription.api_key) payload['ai.transcription.api_key'] = aiConfig.transcription.api_key
                     // Vault settings
                     payload['ai.vault.api_url'] = aiConfig.vault.api_url || ''
                     payload['ai.vault.enabled'] = aiConfig.vault.enabled ? 'true' : 'false'
@@ -5345,7 +5423,7 @@
                         const res = await fetch('/api/admin/ai-config/test', {
                             method: 'POST', credentials: 'include',
                             headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ api_url: url, api_key: key, test_type }),
+                            body: JSON.stringify({ api_url: url, api_key: key, test_type, provider: type === 'transcription' ? section.provider : undefined }),
                         })
                         const data = await res.json()
                         aiConfigStatus[type] = data.status === 'ok' ? 'ok' : 'error'
@@ -5383,8 +5461,29 @@
                     finally { vaultProfilesLoading.value = false }
                 }
 
+                // Every media with sound can be transcribed (transcription_worker.is_transcribable):
+                // a document only with an audio or video mime type, never an animation.
+                const TRANSCRIBABLE_TYPES = ['voice', 'video_note', 'audio', 'video', 'document']
+                const hasSound = (msg) => {
+                    const type = msg?.media?.type
+                    if (!TRANSCRIBABLE_TYPES.includes(type)) return false
+                    if (type !== 'document') return true
+                    const mime = (msg.media?.mime_type || '').toLowerCase()
+                    return mime.startsWith('audio/') || mime.startsWith('video/')
+                }
+                // The transcript button: a downloaded file with sound and no OCR/translation in ocr_text.
+                const canTranscribe = (msg) => !!(isMasterOrAbove.value && advancedFeatures.transcription
+                    && aiConfig.transcription?.enabled && msg?.media?.file_path && hasSound(msg) && !msg.ocr_text)
+                const transcriptionTypeOn = (t) => (aiConfig.transcription.types || 'voice').split(',').map(x => x.trim()).includes(t)
+                const toggleTranscriptionType = (t) => {
+                    const on = new Set((aiConfig.transcription.types || 'voice').split(',').map(x => x.trim()).filter(Boolean))
+                    if (on.has(t)) on.delete(t); else on.add(t)
+                    aiConfig.transcription.types = TRANSCRIBABLE_TYPES.filter(x => on.has(x)).join(',')
+                    aiConfigDirty.value = true
+                }
+
                 // Voice sample dialog for vault
-                // On-demand transcribe a single voice note via context menu
+                // On-demand transcribe one file with sound (context menu or transcript button)
                 const transcribeOneVoiceNote = async (msg) => {
                     if (msg._transcribing) return
                     msg._transcribing = true
@@ -5399,6 +5498,8 @@
                         if (data.status === 'ok' && data.text) {
                             msg.ocr_text = data.text
                             showToast('Transcription complete')
+                        } else if (data.status === 'ok' && data.pending) {
+                            showToast(data.message || 'Still transcribing')
                         } else if (data.status === 'ok') {
                             showToast('No speech detected')
                         } else { showToast(data.message || 'Transcription failed', 'error') }
@@ -5726,6 +5827,7 @@
                         // Phase 2: Inline media context menu (photos + videos)
                         const isVideo = data.media?.type === 'video'
                         items.push({ label: isVideo ? 'Play Video' : 'View Full Size', icon: isVideo ? 'fa-play' : 'fa-expand', action: () => { closeContextMenu(); openMedia(data) }})
+                        if (canTranscribe(data)) items.push({ label: 'Transcribe', icon: 'fa-language', action: () => { closeContextMenu(); transcribeOneVoiceNote(data) }})
                         if (!noDownload.value) items.push({ label: isVideo ? 'Download Video' : 'Download Image', icon: 'fa-download', action: () => window.open(getMediaUrl(data) + '?download=1', '_blank') })
                         items.push({ label: 'Open in New Tab', icon: 'fa-external-link-alt', action: () => window.open(getMediaUrl(data), '_blank') })
                         items.push({ label: 'Copy Link', icon: 'fa-link', action: () => {
@@ -11551,6 +11653,10 @@
                     showVoiceSampleDialog,
                     submitVoiceSample,
                     transcribeOneVoiceNote,
+                    TRANSCRIBABLE_TYPES,
+                    canTranscribe,
+                    transcriptionTypeOn,
+                    toggleTranscriptionType,
                     chatOcrEnabled,
                     chatOcrVisible,
                     ocrProgress,
