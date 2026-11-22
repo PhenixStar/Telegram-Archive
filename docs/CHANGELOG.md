@@ -4,6 +4,35 @@ All notable changes to this project are documented here.
 
 For upgrade instructions, see [Upgrading](#upgrading) at the bottom.
 
+## [Unreleased] - listener, deletion sync and status
+
+### Added
+- **`SYNC_DELETIONS_EDITS_DAYS`** (upstream #610): limits the `SYNC_DELETIONS_EDITS`
+  sweep to messages posted in the last N days, newest first. `0`, the default,
+  keeps the full sweep. Edits and deletions of older posts wait for a run with `0`.
+- **`telegram-archive status [--json]`** (upstream #499, #600): archive health for
+  cron. Exits 1 when no backup has run, the last run did not finish, the schedule
+  (viewer override or `SCHEDULE`) has fired twice since the last start,
+  `ENABLE_LISTENER=true` and the listener has no heartbeat in 3 minutes, or the
+  database cannot be read. One archive per stack: no account keys.
+- **Listener monitoring state** (upstream #600): a running listener writes
+  `listener_heartbeat` every 30 s plus `listener_last_update`,
+  `listener_deletions_blocked` and `listener_last_rate_limit` to the metadata
+  table. Each deletion event the rate limiter blocks logs one warning with the
+  message ids and how to record them.
+
+### Fixed
+- **The listener replays edits and deletions missed during a restart**
+  (upstream #613, #614, #616): it loads the update state Telethon saved in the
+  session file after its handlers are attached and asks Telegram for the
+  difference; a difference already running defers the replay instead of losing
+  it, and restored channels start their difference at once instead of after
+  15 minutes. Any error falls back to live updates. The too-long warning names
+  no chat (upstream's `LOG_CHAT_TITLES` naming is not ported).
+
+All of the listener changes are inert with `ENABLE_LISTENER=false`; the
+viewer image ships without the listener.
+
 ## [7.18.4] - 2026-11-23
 
 ### Fixed

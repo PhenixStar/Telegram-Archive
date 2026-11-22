@@ -267,6 +267,7 @@ The **Scope** column shows whether each variable applies to the backup scheduler
 | `SESSION_NAME` | `telegram_backup` | B | Telethon session file name |
 | `DEDUPLICATE_MEDIA` | `true` | B | Symlink identical media files across chats to save disk space |
 | `SYNC_DELETIONS_EDITS` | `false` | B | Batch-check ALL messages for edits/deletions each run (expensive!) |
+| `SYNC_DELETIONS_EDITS_DAYS` | `0` | B | Limit `SYNC_DELETIONS_EDITS` to messages posted in the last N days, newest first. `0` re-checks every message. Floored at 0; a non-number stops startup. Changes to older messages wait for a run with `0` |
 | `VERIFY_MEDIA` | `false` | B | Re-download missing or corrupted media files |
 | `STATS_CALCULATION_HOUR` | `3` | B | Hour (0-23) to recalculate backup statistics daily |
 | `PRIORITY_CHAT_IDS` | - | B | Comma-separated chat IDs to process first in all operations |
@@ -385,7 +386,11 @@ LISTEN_NEW_MESSAGES: "true"    # Save new messages instantly (default: true)
 
 **Backup protection:** `LISTEN_DELETIONS=false` is the safe default. Set `LISTEN_DELETIONS=true` only if you explicitly want mirror behavior where Telegram deletions also remove archived messages.
 
-**Alternative — batch sync:** set `SYNC_DELETIONS_EDITS=true` to check ALL backed-up messages on each scheduled run. This is expensive and slow — only use for a one-time catch-up, then switch to the real-time listener.
+**Restart replay:** on its first start the listener loads the update state Telethon saved in the session file and asks Telegram for what it missed, after its handlers are attached, so edits and deletions made while the container was down are replayed like live updates (deletions still need `LISTEN_DELETIONS=true` and count against the rate limiter below). The startup log shows `Catch-up: resuming from update state dated ...`, or `No saved update state, nothing to replay`. When Telegram answers that too much was missed (roughly 100+ updates in one channel), the replay of that chat is dropped with a `replay as too long (pts A→B)` warning; `SYNC_DELETIONS_EDITS` then recovers the edits and deletions. A one-shot command run with the same session in between saves the current state, so nothing is left to replay. Reactions are not replayed.
+
+**Alternative — batch sync:** set `SYNC_DELETIONS_EDITS=true` to check ALL backed-up messages on each scheduled run. Telegram answers about 300 ids per 30 seconds, so on a large archive one sweep can take more than a day. `SYNC_DELETIONS_EDITS_DAYS=N` re-checks only messages posted in the last N days; edits and deletions of older posts are then seen only on a run with `SYNC_DELETIONS_EDITS_DAYS=0`.
+
+**Monitoring:** a running listener writes `listener_heartbeat` to the metadata table every 30 seconds, together with `listener_last_update` (when it last handled any Telegram update), `listener_deletions_blocked` (deletions the rate limiter refused since it started) and `listener_last_rate_limit` (UTC). `telegram-archive status` reads them; see [CLI Commands](#cli-commands). Each blocked deletion event logs one warning with the message ids and how to record them.
 
 ### Mass Operation Protection
 
@@ -509,6 +514,10 @@ docker compose exec telegram-backup python -m src --help
 # View statistics
 docker compose exec telegram-backup python -m src stats
 
+# Archive health for cron/monitoring (exit 0 healthy, 1 unhealthy or unreadable)
+docker compose exec telegram-backup python -m src status
+docker compose exec telegram-backup python -m src status --json
+
 # List chats
 docker compose exec telegram-backup python -m src list-chats
 
@@ -524,6 +533,18 @@ docker compose exec telegram-backup python -m src backup
 # Re-authenticate (if session expires)
 docker compose exec -it telegram-backup python -m src auth
 ```
+
+### status
+
+`status` reads the database only (no Telegram login, the viewer need not run) and reports the last backup run, the listener, the cached archive counts and the database size. It prints counts and times only, never chat ids, titles or text. It **exits 1** when:
+
+- no backup run has ever started;
+- the last run did not finish: it is not running, and the statistics a run writes after its message sweep are older than its start;
+- the schedule has fired twice since the last run started (one missed tick is allowed, because a tick that arrives while a run is still going is skipped). The schedule is the viewer's override (`backup.schedule` setting) when set, else `SCHEDULE`, read in the command's local time, so run it with the backup's `TZ` (inside the backup container this is already the case);
+- `ENABLE_LISTENER=true` and the listener has stamped no heartbeat in the last 3 minutes;
+- or the configuration is invalid, the database cannot be read, or the schedule is not a valid cron string. Then it prints `Status failed: <error>` on stderr.
+
+Otherwise it exits 0. `--json` prints the payload with `healthy`, `problems` and `schedule` added; log lines go to stderr, so stdout holds only the JSON. The statistics are also recalculated by the viewer (daily and on demand), so a recalculation after a failed run hides that failure until the next run starts.
 
 ## Data Storage
 

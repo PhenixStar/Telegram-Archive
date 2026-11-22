@@ -9,7 +9,7 @@ import logging
 import os
 import random
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from telethon import TelegramClient
 from telethon.errors import (
@@ -38,7 +38,7 @@ from telethon.utils import get_peer_id
 
 from .backup_extraction import BackupExtractionMixin
 from .backup_media import BackupMediaMixin
-from .config import Config
+from .config import Config, sync_deletions_edits_window
 from .connection import TelegramConnection
 from .db import DatabaseAdapter, create_adapter
 from .folder_utils import (
@@ -50,6 +50,7 @@ from .folder_utils import (
 )
 from .media_errors import is_media_location_error
 from .media_integrity import ShortDownloadError, check_complete_download, declared_document_size, visible_media_root
+from .message_utils import utcnow_naive
 from .parallel_download import ParallelDownloader
 from .rich_message import effective_message_text, rich_message_of
 from .telegram_stall_guard import (
@@ -1857,10 +1858,17 @@ class TelegramBackup(BackupMediaMixin, BackupExtractionMixin):
             chat_id: Chat ID to sync
             entity: Telegram entity
         """
-        logger.info(f"  → Syncing deletions and edits for chat {chat_id}...")
-
-        # Get all local message IDs and their edit dates
-        local_messages = await self.db.get_messages_sync_data(chat_id)
+        # SYNC_DELETIONS_EDITS_DAYS: 0 reads every stored message; N>0 only the
+        # messages posted in the last N days, newest first.
+        days = sync_deletions_edits_window(self.config)
+        if days > 0:
+            since = utcnow_naive() - timedelta(days=days)
+            local_messages = await self.db.get_messages_sync_data(chat_id, since=since)
+            window = f"posted in the last {days:g} days"
+        else:
+            local_messages = await self.db.get_messages_sync_data(chat_id)
+            window = "(all)"
+        logger.info(f"  → Syncing deletions and edits for chat {chat_id}: {len(local_messages)} messages {window}")
         if not local_messages:
             return
 

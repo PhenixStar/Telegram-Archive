@@ -9,6 +9,7 @@ import os
 import platform
 import re
 import sys
+from datetime import UTC, datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dotenv import load_dotenv
@@ -58,6 +59,23 @@ def _normalize_mime_type(value: str) -> str:
     so one parameter would otherwise defeat a configured match.
     """
     return value.split(";", 1)[0].strip().lower()
+
+
+def sync_deletions_edits_window(config) -> float:
+    """SYNC_DELETIONS_EDITS_DAYS of ``config``, or 0 when it holds no usable number.
+
+    0 means the sync re-reads every stored message. Test doubles built on
+    MagicMock answer any attribute with a mock, which must read as 0. A window
+    reaching back past year 1 covers every message anyway and would overflow
+    ``now - timedelta(days=...)``, so it reads as 0 too.
+    """
+    days = getattr(config, "sync_deletions_edits_days", 0)
+    if isinstance(days, bool) or not isinstance(days, (int, float)) or days != days:  # days != days: NaN
+        return 0.0
+    days = max(0.0, float(days))
+    if days >= (datetime.now(UTC).replace(tzinfo=None) - datetime.min).days:
+        return 0.0
+    return days
 
 
 def build_telegram_proxy_from_env() -> dict | None:
@@ -442,6 +460,11 @@ class Config:
         # Sync options for exact Telegram mirroring (WARNING: expensive operation)
         # When enabled, checks all backed up messages for deletions/edits on Telegram
         self.sync_deletions_edits = os.getenv("SYNC_DELETIONS_EDITS", "false").lower() == "true"
+        # SYNC_DELETIONS_EDITS_DAYS: limit that sync to messages posted in the last N
+        # days. Telegram answers about 300 ids per 30 s by id, so a full sweep of
+        # millions of messages takes days. 0 (default) re-reads every stored message.
+        # Floored at 0; a non-number stops startup (float() raises ValueError).
+        self.sync_deletions_edits_days = max(0.0, float(os.getenv("SYNC_DELETIONS_EDITS_DAYS", "0") or "0"))
 
         # Media verification mode
         # When enabled, checks all media files on disk and re-downloads missing/corrupted ones
@@ -678,9 +701,16 @@ class Config:
             logger.debug(f"  Chat types: {self.chat_types}")
         logger.debug(f"Schedule: {self.schedule}")
         if self.sync_deletions_edits:
-            logger.warning(
-                "SYNC_DELETIONS_EDITS enabled - this will check ALL messages for deletions/edits (expensive!)"
-            )
+            days = sync_deletions_edits_window(self)
+            if days > 0:
+                logger.warning(
+                    f"SYNC_DELETIONS_EDITS enabled - this will check messages from the last {days:g} days "
+                    "for deletions/edits"
+                )
+            else:
+                logger.warning(
+                    "SYNC_DELETIONS_EDITS enabled - this will check ALL messages for deletions/edits (expensive!)"
+                )
         if self.verify_media:
             logger.info("VERIFY_MEDIA enabled - will check for missing/corrupted media files and re-download them")
         if self.parallel_download_enabled:

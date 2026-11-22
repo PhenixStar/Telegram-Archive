@@ -204,6 +204,14 @@ class TelegramConnection:
             **self.config.get_telegram_client_kwargs(),
         )
 
+        # Read the saved update state before connect() lets the keepalive
+        # overwrite it; listener.connect() loads it after attaching its handlers,
+        # so updates missed during a restart are replayed. Listener only.
+        if getattr(self.config, "enable_listener", False) is True:
+            from .update_state import remember_saved_state
+
+            await remember_saved_state(self._client)
+
         # Enable WAL mode for session DB to handle concurrent access
         self._enable_wal_mode()
 

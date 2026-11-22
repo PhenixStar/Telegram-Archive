@@ -31,6 +31,7 @@ GETTING STARTED:
   3. View and export data:
      telegram-archive list-chats   # List all backed up chats
      telegram-archive stats        # Show backup statistics
+     telegram-archive status       # Is the archive healthy? (exit code 1 if not)
      telegram-archive export -o file.json  # Export to JSON
 
   4. Import Telegram Desktop exports:
@@ -108,6 +109,20 @@ For more information, visit: https://github.com/GeiserX/Telegram-Archive
         help="Show backup statistics",
         description="Display statistics about backed up chats, messages, and media.",
     )
+
+    # Status command
+    status_parser = subparsers.add_parser(
+        "status",
+        help="Show whether the archive is healthy (exit code 1 if not)",
+        description=(
+            "Report the last backup run, the listener state, archive counts and the "
+            "database size, straight from the database (no Telegram login). Exits 1 "
+            "when no backup has run, the last backup did not finish, the schedule "
+            "has missed a run, ENABLE_LISTENER is on and the listener is not running, "
+            "or the database cannot be read."
+        ),
+    )
+    status_parser.add_argument("--json", action="store_true", help="Print the status as JSON")
 
     # List chats command
     list_parser = subparsers.add_parser(
@@ -208,6 +223,36 @@ async def run_stats(args) -> int:
     except Exception as e:
         print(f"Stats failed: {e}", file=sys.stderr)
         return 1
+
+
+async def run_status(args) -> int:
+    """Run status command: 0 when the archive is healthy, 1 when it is not or cannot be read."""
+    import json
+
+    from .config import Config, setup_logging
+    from .db import close_adapter, create_adapter
+    from .status import collect_status, effective_schedule, format_status, health_problems
+
+    try:
+        config = Config()
+        setup_logging(config)
+
+        db = await create_adapter()
+        try:
+            status = await collect_status(db)
+            schedule = await effective_schedule(db, config.schedule)
+        finally:
+            await close_adapter()
+        problems = health_problems(status, schedule, listener_expected=config.enable_listener)
+    except Exception as e:
+        print(f"Status failed: {e}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps({**status, "schedule": schedule, "healthy": not problems, "problems": problems}, indent=2))
+    else:
+        print(format_status(status, problems))
+    return 1 if problems else 0
 
 
 async def run_list_chats(args) -> int:
@@ -353,6 +398,8 @@ def main() -> int:
         return asyncio.run(run_export(args))
     elif args.command == "stats":
         return asyncio.run(run_stats(args))
+    elif args.command == "status":
+        return asyncio.run(run_status(args))
     elif args.command == "list-chats":
         return asyncio.run(run_list_chats(args))
     elif args.command == "import":

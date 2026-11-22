@@ -1405,14 +1405,21 @@ class MessageMixin:
                 "last_message_date": last_message.isoformat() if last_message else None,
             }
 
-    async def get_messages_sync_data(self, chat_id: int) -> dict[int, str | None]:
-        """Get message IDs and their edit dates for sync checking."""
+    async def get_messages_sync_data(self, chat_id: int, since: datetime | None = None) -> dict[int, str | None]:
+        """Get message IDs and their edit dates for sync checking.
+
+        ``since`` (naive UTC, like ``Message.date``) keeps only messages posted at
+        or after it, highest id first (SYNC_DELETIONS_EDITS_DAYS). None returns
+        every stored message.
+        """
         async with self.db_manager.async_session_factory() as session:
             # Exclude soft-deleted rows so sync doesn't re-check them. The is_(None) arm is
             # defensive (is_deleted is NOT NULL with server_default 0) and mirrors is_archived.
             stmt = select(Message.id, Message.edit_date).where(
                 and_(Message.chat_id == chat_id, or_(Message.is_deleted == 0, Message.is_deleted.is_(None)))
             )
+            if since is not None:
+                stmt = stmt.where(Message.date >= since).order_by(Message.id.desc())
             result = await session.execute(stmt)
             return {row.id: row.edit_date for row in result}
 
