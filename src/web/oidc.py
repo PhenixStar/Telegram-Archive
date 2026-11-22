@@ -37,24 +37,38 @@ _MAX_IDENTITY_LENGTH = 254
 _DEFAULT_SCOPES = "openid email profile"
 _DEFAULT_PROVIDER_NAME = "single sign-on"
 REQUIRED_ENV_VARS = ("OIDC_ISSUER", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET", "OIDC_REDIRECT_URI")
+# Set to their defaults by docker-compose on every deploy, so their presence
+# alone does not mean the operator tried to configure OIDC.
+_ALWAYS_SET_ENV_VARS = frozenset({"OIDC_SCOPES", "OIDC_USERNAME_CLAIM", "OIDC_DEFAULT_ACCESS"})
+# Opaque provider ids: case is significant, so they are compared as sent.
+CASE_SENSITIVE_CLAIMS = frozenset({"sub", "oid"})
+_STATE_KEY_LABEL = b"oidc-state-v1"
 
 
 class OIDCError(Exception):
     """A login that cannot be completed; the message is safe to show the operator."""
 
 
-def _csv(value: str) -> set[str]:
-    return {item.strip().lower() for item in value.split(",") if item.strip()}
+def _fold(value: str, lower: bool) -> str:
+    return value.lower() if lower else value
 
 
-def _pairs(value: str) -> dict[str, str]:
-    """``identity=account`` pairs; identities lowercased, account names kept as written."""
+def _csv(value: str, lower: bool = True) -> set[str]:
+    return {_fold(item.strip(), lower) for item in value.split(",") if item.strip()}
+
+
+def _pairs(value: str, lower: bool = True) -> dict[str, str]:
+    """``identity=account`` pairs; identities folded like the claim, account names kept as written."""
     mapping: dict[str, str] = {}
     for item in value.split(","):
         identity, sep, username = item.partition("=")
         if sep and identity.strip() and username.strip():
-            mapping[identity.strip().lower()] = username.strip()
+            mapping[_fold(identity.strip(), lower)] = username.strip()
     return mapping
+
+
+def _env_flag(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() in ("1", "true", "yes", "on")
 
 
 @dataclass(frozen=True)
@@ -70,6 +84,9 @@ class OIDCConfig:
     default_access: str = "none"
     # Label of the login-page button ("Sign in with <provider_name>").
     provider_name: str = _DEFAULT_PROVIDER_NAME
+    # Accept an email claim whose email_verified is absent (Cloudflare Access
+    # never sends it). An explicit false is refused either way.
+    allow_unverified_email: bool = False
 
     @classmethod
     def from_env(cls) -> OIDCConfig | None:
@@ -80,23 +97,38 @@ class OIDCConfig:
         redirect_uri = os.getenv("OIDC_REDIRECT_URI", "").strip()
         if not (issuer and client_id and client_secret and redirect_uri):
             return None
+        username_claim = os.getenv("OIDC_USERNAME_CLAIM", "email").strip() or "email"
+        fold = username_claim not in CASE_SENSITIVE_CLAIMS
         return cls(
             issuer=issuer,
             client_id=client_id,
             client_secret=client_secret,
             redirect_uri=redirect_uri,
             scopes=os.getenv("OIDC_SCOPES", _DEFAULT_SCOPES).strip() or _DEFAULT_SCOPES,
-            username_claim=os.getenv("OIDC_USERNAME_CLAIM", "email").strip() or "email",
-            admin_users=frozenset(_csv(os.getenv("OIDC_ADMIN_USERS", ""))),
-            user_map=_pairs(os.getenv("OIDC_USER_MAP", "")),
+            username_claim=username_claim,
+            admin_users=frozenset(_csv(os.getenv("OIDC_ADMIN_USERS", ""), fold)),
+            user_map=_pairs(os.getenv("OIDC_USER_MAP", ""), fold),
             default_access=os.getenv("OIDC_DEFAULT_ACCESS", "none").strip().lower(),
             provider_name=os.getenv("OIDC_PROVIDER_NAME", "").strip()[:64] or _DEFAULT_PROVIDER_NAME,
+            allow_unverified_email=_env_flag("OIDC_ALLOW_UNVERIFIED_EMAIL"),
         )
+
+    @property
+    def state_key(self) -> str:
+        """Key for the login-state cookie, derived so the raw client secret never signs anything we hand out."""
+        return hmac.new(self.client_secret.encode(), _STATE_KEY_LABEL, hashlib.sha256).hexdigest()
 
 
 def missing_env_vars() -> list[str]:
     """Required OIDC_* variables that are unset, for the startup warning."""
     return [name for name in REQUIRED_ENV_VARS if not os.getenv(name, "").strip()]
+
+
+def partially_configured() -> bool:
+    """Some OIDC_* variable is set by the operator, ignoring the ones compose always sets."""
+    return any(
+        k.startswith("OIDC_") and k not in _ALWAYS_SET_ENV_VARS and v.strip() for k, v in os.environ.items()
+    )
 
 
 def _b64e(raw: bytes) -> str:
@@ -307,18 +339,28 @@ def validate_id_token(
     return claims
 
 
-def identity_from_claims(claims: dict[str, object], cfg: OIDCConfig) -> str:
-    """The lowercased username claim, or OIDCError when the provider did not send a usable one.
+def _email_verified(claims: dict[str, object], cfg: OIDCConfig) -> bool:
+    """True only for an explicit ``email_verified: true``; absent counts only with OIDC_ALLOW_UNVERIFIED_EMAIL."""
+    if "email_verified" not in claims:
+        return cfg.allow_unverified_email
+    value = claims["email_verified"]
+    # Some providers send the boolean as a string.
+    return value is True or (isinstance(value, str) and value.strip().lower() == "true")
 
-    A missing ``email_verified`` is accepted on purpose (Cloudflare Access never
-    sends it); only an explicit false refuses.
+
+def identity_from_claims(claims: dict[str, object], cfg: OIDCConfig) -> str:
+    """The username claim, or OIDCError when the provider did not send a usable one.
+
+    Lowercased, except for opaque ids (``sub``, ``oid``) whose case is significant.
+    An email identity needs ``email_verified: true``; a missing flag is accepted
+    only with OIDC_ALLOW_UNVERIFIED_EMAIL (Cloudflare Access never sends it).
     """
-    if cfg.username_claim == "email" and str(claims.get("email_verified", True)).strip().lower() in ("false", "0"):
+    if cfg.username_claim == "email" and not _email_verified(claims, cfg):
         raise OIDCError("The provider has not verified this email address")
     value = claims.get(cfg.username_claim)
     if not isinstance(value, str) or not value.strip():
         raise OIDCError(f"ID token has no '{cfg.username_claim}' claim")
-    identity = value.strip().lower()
+    identity = _fold(value.strip(), cfg.username_claim not in CASE_SENSITIVE_CLAIMS)
     if len(identity) > _MAX_IDENTITY_LENGTH or not identity.isprintable():
         raise OIDCError(f"ID token '{cfg.username_claim}' claim is not a usable username")
     return identity

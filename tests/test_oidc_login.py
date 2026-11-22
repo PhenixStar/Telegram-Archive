@@ -52,7 +52,14 @@ def _jwt(claims: dict) -> str:
 
 
 def _claims(**over):
-    base = {"iss": CFG.issuer, "aud": CFG.client_id, "exp": time.time() + 300, "nonce": "n1", "email": "Admin@Example.com"}
+    base = {
+        "iss": CFG.issuer,
+        "aud": CFG.client_id,
+        "exp": time.time() + 300,
+        "nonce": "n1",
+        "email": "Admin@Example.com",
+        "email_verified": True,
+    }
     base.update(over)
     return base
 
@@ -67,6 +74,7 @@ def _mock_db():
     db.get_session = AsyncMock(return_value=None)
     db.delete_session = AsyncMock()
     db.get_all_viewer_accounts = AsyncMock(return_value=[])
+    db.list_user_accounts = AsyncMock(return_value=[])
     return db
 
 
@@ -205,8 +213,125 @@ def test_unverified_email_in_any_spelling_rejected(value):
     assert oidc.identity_from_claims({"email": "a@b.c", "email_verified": "true"}, CFG) == "a@b.c"
 
 
-def test_missing_email_verified_is_accepted_on_purpose():
-    assert oidc.identity_from_claims({"email": "a@b.c"}, CFG) == "a@b.c"
+def test_missing_email_verified_is_refused_unless_opted_in():
+    with pytest.raises(oidc.OIDCError):
+        oidc.identity_from_claims({"email": "a@b.c"}, CFG)
+    for odd in (None, 1, "yes", {}):
+        with pytest.raises(oidc.OIDCError):
+            oidc.identity_from_claims({"email": "a@b.c", "email_verified": odd}, CFG)
+    lax = oidc.OIDCConfig(**{**CFG.__dict__, "allow_unverified_email": True})
+    assert oidc.identity_from_claims({"email": "a@b.c"}, lax) == "a@b.c"
+    # The opt-in covers a missing flag only, never an explicit false.
+    with pytest.raises(oidc.OIDCError):
+        oidc.identity_from_claims({"email": "a@b.c", "email_verified": False}, lax)
+
+
+def test_email_verified_is_not_required_for_other_claims():
+    cfg = oidc.OIDCConfig(CFG.issuer, "c", "s", "https://x/cb", username_claim="preferred_username")
+    assert oidc.identity_from_claims({"preferred_username": "Bob"}, cfg) == "bob"
+
+
+def test_allow_unverified_email_from_env(monkeypatch):
+    for k in oidc.REQUIRED_ENV_VARS:
+        monkeypatch.setenv(k, "x")
+    monkeypatch.delenv("OIDC_ALLOW_UNVERIFIED_EMAIL", raising=False)
+    assert oidc.OIDCConfig.from_env().allow_unverified_email is False
+    monkeypatch.setenv("OIDC_ALLOW_UNVERIFIED_EMAIL", "true")
+    assert oidc.OIDCConfig.from_env().allow_unverified_email is True
+
+
+def test_callback_refuses_an_email_without_email_verified(client):
+    tc, d, _ = client
+    state, nonce = _begin(tc)
+    token = _jwt({k: v for k, v in _claims(nonce=nonce, email="new@example.com").items() if k != "email_verified"})
+    with patch.object(oidc, "exchange_code", AsyncMock(return_value=token)):
+        resp = tc.get("/api/oidc/callback", params={"code": "c", "state": state})
+    assert resp.headers["location"] == "/?sso_error=invalid_token" and not d._sessions
+
+
+@pytest.mark.parametrize("claim", ["sub", "oid"])
+def test_opaque_id_claims_keep_their_case(claim, monkeypatch):
+    cfg = oidc.OIDCConfig(CFG.issuer, "c", "s", "https://x/cb", username_claim=claim)
+    assert oidc.identity_from_claims({claim: "AbC-123"}, cfg) == "AbC-123"
+    for k in oidc.REQUIRED_ENV_VARS:
+        monkeypatch.setenv(k, "x")
+    monkeypatch.setenv("OIDC_USERNAME_CLAIM", claim)
+    monkeypatch.setenv("OIDC_ADMIN_USERS", "AbC-123")
+    monkeypatch.setenv("OIDC_USER_MAP", "XyZ=jordan")
+    env_cfg = oidc.OIDCConfig.from_env()
+    assert env_cfg.admin_users == {"AbC-123"} and env_cfg.user_map == {"XyZ": "jordan"}
+
+
+def test_state_cookie_is_signed_with_a_derived_key_not_the_client_secret():
+    assert CFG.state_key != CFG.client_secret
+    other = oidc.OIDCConfig(**{**CFG.__dict__, "client_secret": "different"})
+    assert other.state_key != CFG.state_key
+    cookie = oidc.sign_state(CFG.state_key, "st", "no", "ve")
+    assert oidc.verify_state(CFG.state_key, cookie) is not None
+    assert oidc.verify_state(CFG.client_secret, cookie) is None
+
+
+def test_route_state_cookie_uses_the_derived_key(client):
+    tc, _, _ = client
+    resp = tc.get("/api/oidc/login")
+    cookie = resp.cookies[routes_oidc.STATE_COOKIE_NAME]
+    assert oidc.verify_state(CFG.state_key, cookie) is not None
+    assert oidc.verify_state(CFG.client_secret, cookie) is None
+
+
+def test_compose_defaults_alone_are_not_a_partial_config(monkeypatch):
+    for k in list(__import__("os").environ):
+        if k.startswith("OIDC_"):
+            monkeypatch.delenv(k)
+    monkeypatch.setenv("OIDC_SCOPES", "openid email profile")
+    monkeypatch.setenv("OIDC_USERNAME_CLAIM", "email")
+    monkeypatch.setenv("OIDC_DEFAULT_ACCESS", "none")
+    monkeypatch.setenv("OIDC_ISSUER", "")
+    assert oidc.partially_configured() is False
+    monkeypatch.setenv("OIDC_ISSUER", "https://idp.example")
+    assert oidc.partially_configured() is True
+
+
+def test_unmapped_identity_cannot_take_over_a_differently_cased_password_account():
+    rows = [{"username": "New@Example.com", "is_active": 1, "created_by": "hyper", "password_hash": "h",
+             "allowed_chat_ids": None}]
+    with pytest.raises(HTTPException) as exc:
+        _resolve_with_listings(CFG, "new@example.com", viewers=rows)
+    assert exc.value.status_code == 403
+
+
+def test_differently_cased_oidc_account_is_reused_with_its_spelling():
+    rows = [{"username": "New@Example.com", "is_active": 1, "created_by": "oidc", "password_hash": "",
+             "allowed_chat_ids": "[]"}]
+    user, db = _resolve_with_listings(CFG, "new@example.com", viewers=rows)
+    assert user.username == "New@Example.com" and user.role == "viewer"
+    db.create_viewer_account.assert_not_awaited()
+
+
+def test_differently_cased_admin_user_account_is_never_reachable():
+    with pytest.raises(HTTPException) as exc:
+        _resolve_with_listings(PREF, "boss", users=[{"username": "BOSS", "role": "admin", "is_active": 1}])
+    assert exc.value.status_code == 403
+
+
+def _resolve_with_listings(cfg, identity, viewers=(), users=()):
+    """Resolve with case-variant rows visible only through the account listings (no exact match)."""
+    db = _mock_db()
+    db.get_all_viewer_accounts = AsyncMock(return_value=list(viewers))
+    db.list_user_accounts = AsyncMock(return_value=list(users))
+
+    async def exact_viewer(name):
+        return next((dict(r) for r in viewers if r["username"] == name), None)
+
+    db.get_viewer_by_username = AsyncMock(side_effect=exact_viewer)
+    patches = _auth_patches(db, cfg)
+    for p in patches:
+        p.start()
+    try:
+        return asyncio.run(routes_oidc.resolve_oidc_user(cfg, identity)), db
+    finally:
+        for p in reversed(patches):
+            p.stop()
 
 
 def test_oversized_or_control_identity_rejected():

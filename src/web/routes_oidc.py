@@ -82,19 +82,38 @@ async def resolve_oidc_user(cfg: oidc.OIDCConfig, identity: str) -> UserContext:
         if name.lower() in reserved or name.lower().startswith("token:"):
             raise HTTPException(status_code=403, detail=_REFUSED)
     if deps.db:
+        # Usernames are compared case-insensitively: "Bob" and "bob" are the
+        # same person to the operator, so neither may take over the other.
         # Admin and super-admin accounts share the login namespace with viewer
         # accounts; a viewer row under the same name would shadow the person.
-        if await deps.db.get_user_by_username(name):
+        if await _same_name_rows(deps.db.get_user_by_username, deps.db.list_user_accounts, name):
             raise HTTPException(status_code=403, detail=_REFUSED)
+        viewers = await _same_name_rows(deps.db.get_viewer_by_username, deps.db.get_all_viewer_accounts, name)
         if mapped is None:
-            existing = await deps.db.get_viewer_by_username(name)
             # created_by alone is not proof: an admin named "oidc" stamps its
             # password accounts the same way, and a password can be set later.
-            if existing and (existing.get("created_by") != _OIDC_CREATED_BY or existing.get("password_hash")):
+            if any(row.get("created_by") != _OIDC_CREATED_BY or row.get("password_hash") for row in viewers):
                 raise HTTPException(status_code=403, detail=_REFUSED)
+        if len(viewers) == 1:
+            # Reuse the stored spelling instead of creating a second, differently cased row.
+            name = str(viewers[0]["username"])
     return await deps._resolve_proxy_user(
         name, admin_users=(), default_access=cfg.default_access, created_by=_OIDC_CREATED_BY
     )
+
+
+async def _same_name_rows(get_exact, list_all, name: str) -> list[dict]:
+    """Account rows whose username equals ``name`` ignoring case (exact match first)."""
+    rows: dict[str, dict] = {}
+    exact = await get_exact(name)
+    if exact:
+        rows[str(exact["username"]) if "username" in exact else name] = exact
+    folded = name.lower()
+    for row in await list_all() or []:
+        username = str(row.get("username", ""))
+        if username.lower() == folded:
+            rows.setdefault(username, row)
+    return list(rows.values())
 
 
 def _sso_error_redirect(code: str) -> RedirectResponse:
@@ -143,7 +162,7 @@ async def oidc_login(request: Request):
     response = RedirectResponse(oidc.authorize_url(meta, cfg, login_state), status_code=302)
     response.set_cookie(
         key=STATE_COOKIE_NAME,
-        value=oidc.sign_state(cfg.client_secret, login_state["state"], login_state["nonce"], login_state["verifier"]),
+        value=oidc.sign_state(cfg.state_key, login_state["state"], login_state["nonce"], login_state["verifier"]),
         httponly=True,
         secure=deps._get_secure_cookies(request),
         samesite="lax",
@@ -178,7 +197,7 @@ async def oidc_callback(
     if error:
         return await _refuse("cancelled")
 
-    pending = oidc.verify_state(cfg.client_secret, state_cookie)
+    pending = oidc.verify_state(cfg.state_key, state_cookie)
     # Compared as bytes so non-ASCII input is refused, audited and counted instead of raising.
     if not pending or not code or not state or not secrets.compare_digest(state.encode(), pending["state"].encode()):
         return await _refuse("expired")

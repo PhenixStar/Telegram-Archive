@@ -314,7 +314,8 @@ The **Scope** column shows whether each variable applies to the backup scheduler
 | `AUTH_SESSION_DAYS` | `30` | V | Days before re-authentication is required |
 | `OIDC_ISSUER` / `OIDC_CLIENT_ID` / `OIDC_CLIENT_SECRET` / `OIDC_REDIRECT_URI` | - | V | Single sign-on with an OpenID Connect provider (authorization code + PKCE). Off unless all four are set and a password login is configured; the redirect URI is `https://<viewer>/api/oidc/callback` |
 | `OIDC_SCOPES` | `openid email profile` | V | Scopes requested from the provider |
-| `OIDC_USERNAME_CLAIM` | `email` | V | ID-token claim that names the user (an explicit `email_verified: false` is refused) |
+| `OIDC_USERNAME_CLAIM` | `email` | V | ID-token claim that names the user; lowercased except `sub` and `oid`. With `email`, the token must carry `email_verified: true` |
+| `OIDC_ALLOW_UNVERIFIED_EMAIL` | `false` | V | Accept an email identity whose token omits `email_verified` (for Cloudflare Access, which never sends it); an explicit `false` is always refused |
 | `OIDC_ADMIN_USERS` | - | V | Comma-separated claim values that get the master role; removing one ends their master sessions |
 | `OIDC_USER_MAP` | - | V | `claim=account` pairs attaching a person to an existing viewer account (pointing at the env login name gives master) |
 | `OIDC_DEFAULT_ACCESS` | `none` | V | Chat access of auto-created SSO viewers: `none` or `all` |
@@ -334,6 +335,8 @@ The **Scope** column shows whether each variable applies to the backup scheduler
 | `VAPID_PRIVATE_KEY` | *auto-generated* | V | Custom VAPID private key for Web Push |
 | `VAPID_PUBLIC_KEY` | *auto-generated* | V | Custom VAPID public key for Web Push |
 | `VAPID_CONTACT` | `mailto:admin@example.com` | V | Contact email included in Web Push requests |
+
+> **Single sign-on with several archives behind the account router:** an account hand-off carries the master role to the other archive, which keeps it only while its own config backs that name. Give every archive the same `OIDC_ADMIN_USERS` and `AUTH_PROXY_ADMIN_USERS`. Removing an identity from `OIDC_ADMIN_USERS` ends its master sessions on their next request; removing an `OIDC_USER_MAP` entry that points at the env login name does not, so end those sessions in **Admin → Sessions**.
 
 ### Chat Filtering
 

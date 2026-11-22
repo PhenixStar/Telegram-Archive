@@ -383,7 +383,7 @@ if OIDC_CONFIG and AUTH_ENABLED:
     logger.info(f"OpenID Connect single sign-on is ENABLED (Issuer: {OIDC_CONFIG.issuer})")
 elif OIDC_CONFIG:
     logger.warning("OIDC_* is set but single sign-on is OFF: it needs a password login (VIEWER_USERNAME/PASSWORD)")
-elif any(k.startswith("OIDC_") and v.strip() for k, v in os.environ.items()):
+elif oidc.partially_configured():
     logger.warning(
         f"OIDC_* is set but incomplete, single sign-on is OFF; missing: {', '.join(oidc.missing_env_vars())}"
     )
