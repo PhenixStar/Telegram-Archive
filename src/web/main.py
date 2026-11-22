@@ -568,10 +568,12 @@ from .routes_changes import router as changes_router
 from .routes_chat import router as chat_router
 from .routes_health import router as health_router
 from .routes_media import router as media_router
+from .routes_oidc import router as oidc_router  # noqa: E402 - same late-import block as its siblings
 from .routes_websocket import router as ws_router
 
 app.include_router(health_router)
 app.include_router(auth_router)
+app.include_router(oidc_router)
 app.include_router(account_switch_router)
 app.include_router(chat_router)
 app.include_router(changes_router)

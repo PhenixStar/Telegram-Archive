@@ -10,6 +10,7 @@ from fastapi import APIRouter, Cookie, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from . import dependencies as deps
+from . import routes_oidc
 from .dependencies import (
     _SA_PASSWORD,
     _SA_USERNAME,
@@ -79,6 +80,13 @@ async def get_profiles():
     return {"profiles": [default_profile], "show_selector": True}
 
 
+def _oidc_login_hint() -> dict[str, object]:
+    """What the login card needs to offer single sign-on (off unless OIDC is configured)."""
+    if not deps.oidc_active() or deps.OIDC_CONFIG is None:
+        return {"oidc_enabled": False}
+    return {"oidc_enabled": True, "oidc_provider_name": deps.OIDC_CONFIG.provider_name}
+
+
 @router.get("/api/auth/check")
 async def check_auth(request: Request, auth_cookie: str | None = Cookie(default=None, alias=AUTH_COOKIE_NAME)):
     """Check current authentication status. Returns role and username if authenticated."""
@@ -102,15 +110,16 @@ async def check_auth(request: Request, auth_cookie: str | None = Cookie(default=
     if not deps.AUTH_ENABLED and not deps._PROXY_AUTH_ENABLED:
         return {"authenticated": True, "auth_required": False, "role": "master", "username": "anonymous"}
 
+    signed_out = {"authenticated": False, "auth_required": True, **_oidc_login_hint()}
     if not auth_cookie:
-        return {"authenticated": False, "auth_required": True}
+        return signed_out
 
     session = await _resolve_session(auth_cookie)
     if not session:
-        return {"authenticated": False, "auth_required": True}
+        return signed_out
     if time.time() - session.created_at > AUTH_SESSION_SECONDS:
         _sessions.pop(auth_cookie, None)
-        return {"authenticated": False, "auth_required": True}
+        return signed_out
 
     return {
         "authenticated": True,
@@ -171,6 +180,9 @@ async def login(request: Request):
                     samesite="lax",
                     max_age=AUTH_SESSION_SECONDS,
                 )
+                # Not a single sign-on session: drop a marker an earlier SSO login
+                # left, or logout would send this user to the provider.
+                routes_oidc.clear_session_marker(response)
                 if deps.db:
                     await deps.db.create_audit_log(
                         username=username,
@@ -205,6 +217,9 @@ async def login(request: Request):
                     samesite="lax",
                     max_age=AUTH_SESSION_SECONDS,
                 )
+                # Not a single sign-on session: drop a marker an earlier SSO login
+                # left, or logout would send this user to the provider.
+                routes_oidc.clear_session_marker(response)
 
                 if deps.db:
                     await deps.db.create_audit_log(
@@ -232,6 +247,7 @@ async def login(request: Request):
             samesite="lax",
             max_age=AUTH_SESSION_SECONDS,
         )
+        routes_oidc.clear_session_marker(response)
 
         if deps.db:
             await deps.db.create_audit_log(
@@ -261,8 +277,14 @@ async def login(request: Request):
 async def logout(
     request: Request,
     auth_cookie: str | None = Cookie(default=None, alias=AUTH_COOKIE_NAME),
+    oidc_session: str | None = Cookie(default=None, alias=routes_oidc.OIDC_SESSION_COOKIE_NAME),
 ):
-    """Invalidate current session and clear cookie."""
+    """Invalidate current session and clear cookie.
+
+    A single sign-on session also gets the provider's logout URL back (when the
+    provider advertises one), so the next SSO click asks for credentials again
+    instead of signing the same person straight back in.
+    """
     if auth_cookie:
         session = _sessions.pop(auth_cookie, None)
         if deps.db:
@@ -283,8 +305,13 @@ async def logout(
                     ip_address=request.client.host if request.client else None,
                 )
 
-    response = JSONResponse({"success": True})
+    body: dict[str, object] = {"success": True}
+    if auth_cookie and oidc_session and (logout_url := await routes_oidc.provider_logout_url()):
+        body["logout_url"] = logout_url
+    response = JSONResponse(body)
     response.delete_cookie(AUTH_COOKIE_NAME)
+    if oidc_session:
+        routes_oidc.clear_session_marker(response)
     return response
 
 
@@ -354,6 +381,7 @@ async def auth_via_token(request: Request):
         samesite="lax",
         max_age=AUTH_SESSION_SECONDS,
     )
+    routes_oidc.clear_session_marker(response)
 
     await deps.db.create_audit_log(
         username=f"token:{token_label}",
