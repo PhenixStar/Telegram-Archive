@@ -4,6 +4,52 @@ All notable changes to this project are documented here.
 
 For upgrade instructions, see [Upgrading](#upgrading) at the bottom.
 
+## [8.0.0] - 2026-11-23
+
+Rest of the full upstream port (v9.3.1-v9.8.0, owner 2026-11-23). **Schema
+change:** migrations 021-028 run in the backup container (about 30 s on a
+32 GB archive). Start the backup container before the viewer; never downgrade
+(restore the pre-upgrade copy instead).
+
+### Added
+- **Edit history** (upstream #521, #527, #511): every edit is kept with its
+  formatting; a replaced photo or file is kept as an earlier version; added
+  formatting counts as an edit and a reaction-only change no longer does
+  (`messages.edit_hide`). The time row counts edits and peeks at the previous
+  text; the history drawer shows each version with a word diff and its earlier
+  media; an edited-only list. `backfill-details [--apply]` fills `edit_hide`
+  for old edits.
+- **Reactions taken back and their history** (upstream #519, #533):
+  `reactions.removed_at` tombstones and `reaction_history`; never on a partial
+  snapshot or a read without reactions.
+- **Later poll votes and link-preview cards** (upstream #536): `message_snapshots`.
+- **What changed** (upstream #602, #517, #603): cursor paging that never skips
+  rows (`before` still works), media-replaced and reaction-drop kinds, a
+  one-chat feed; migration 027 indexes.
+- **Exports** (upstream #518, #532, #601, #625, #627): JSON lists each
+  message's media and kept versions and marks deleted/edited messages; CSV gains
+  five columns; `export --changed-since`; an offline HTML ZIP from the viewer
+  and from `export-chat`.
+- **Location and contact cards with map pictures** (upstream #529, #554, #557):
+  `FETCH_MAP_PREVIEWS` (on), `backfill-payloads [--apply]`.
+- **Custom emoji pictures** in text and reactions (upstream #563, migration 028).
+- **Transcription** (upstream #485, #486, #489, #490): any file with sound,
+  priority chats, one transcript per audio, speaker labels, provider choice
+  (Voicebox default, OpenAI-compatible, akou).
+- **OpenID Connect sign-in** (upstream #588, #592): off unless every `OIDC_*`
+  setting is present; verified email required unless
+  `OIDC_ALLOW_UNVERIFIED_EMAIL=true`.
+- **Own logo** (upstream #629, option D teal).
+- **Shared media reference checks** (upstream #528, database half): removals
+  delete rows first and files second and never a file another row names;
+  `check-media [--repair]`.
+
+### Not ported
+- #509 Telegram-look redesign as a whole (owner: keep our design).
+- Single multi-account archive and archive merge (#302, #305, #319, #458, #502):
+  this fork runs one archive per stack.
+- The transcript kind of the feed (needs upstream's `media_transcripts`).
+
 ## [7.19.0] - 2026-11-23
 
 First wave of the full upstream port (v9.3.1-v9.8.0, owner 2026-11-23).
