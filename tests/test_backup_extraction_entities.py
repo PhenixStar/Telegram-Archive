@@ -64,12 +64,13 @@ def _make_backup():
 
 
 class TestFormattingEntities(unittest.TestCase):
-    def test_no_entities_omits_raw_data_keys(self):
+    def test_no_entities_stores_an_empty_formatting_list(self):
+        """An empty list says "no formatting", so formatting added by a later edit is an edit."""
         backup = _make_backup()
 
         result = _run(backup._process_message(_make_message(entities=None), -100))
 
-        self.assertNotIn("entities", result["raw_data"])
+        self.assertEqual(result["raw_data"]["entities"], [])
         self.assertNotIn("raw_text", result["raw_data"])
 
     def test_captures_raw_text_alongside_entities(self):

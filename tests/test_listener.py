@@ -658,13 +658,18 @@ class TestEventHandlers:
 
         assert listener.stats["edits_received"] == 1
         assert listener.stats["edits_applied"] == 1
-        listener.db.update_message_text.assert_called_once_with(
-            chat_id=-1001234567890,
-            message_id=42,
-            new_text="Updated text",
-            edit_date=msg.edit_date,
-            text_may_be_truncated=False,
-        )
+        listener.db.update_message_text.assert_called_once()
+        kwargs = listener.db.update_message_text.call_args.kwargs
+        assert kwargs["chat_id"] == -1001234567890
+        assert kwargs["message_id"] == 42
+        assert kwargs["new_text"] == "Updated text"
+        assert kwargs["edit_date"] == msg.edit_date
+        assert kwargs["text_may_be_truncated"] is False
+        # The edit carries Telegram's hidden-edit flag, its formatting and the path that saw it.
+        assert kwargs["edit_hide"] == 0
+        assert kwargs["formatting"]["entities"] == []
+        assert kwargs["source"] == "listener"
+        assert kwargs["media_changed"] is False
 
     def test_on_message_edited_stores_the_whole_tree_of_a_partial_rich_message(self, listener_with_handlers):
         """An edited long Rich Text Editor message arrives truncated too; the edit

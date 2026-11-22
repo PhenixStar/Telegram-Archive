@@ -89,6 +89,10 @@ class Message(Base):
     reply_to_text: Mapped[str | None] = mapped_column(Text)
     forward_from_id: Mapped[int | None] = mapped_column(BigInteger)
     edit_date: Mapped[datetime | None] = mapped_column(DateTime)
+    # Telegram's edit_hide flag for the edit_date beside it (021): 1 when Telegram
+    # says the edit must not be shown (it bumps edit_date for reaction-only
+    # changes), 0 when it shows, NULL when unknown (rows from before 021, imports).
+    edit_hide: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # v6.0.0: media_type, media_id, media_path REMOVED - normalized to media table
     raw_data: Mapped[str | None] = mapped_column(Text)  # JSON string
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, server_default=func.now())
@@ -112,6 +116,12 @@ class Message(Base):
     reactions: Mapped[list[Reaction]] = relationship("Reaction", back_populates="message", lazy="dynamic")
     media_items: Mapped[list[Media]] = relationship("Media", back_populates="message", lazy="selectin")
     versions: Mapped[list[MessageVersion]] = relationship("MessageVersion", back_populates="message", lazy="dynamic")
+    media_versions: Mapped[list[MediaVersion]] = relationship(
+        "MediaVersion", back_populates="message", lazy="dynamic"
+    )
+    snapshots: Mapped[list[MessageSnapshot]] = relationship(
+        "MessageSnapshot", back_populates="message", lazy="dynamic"
+    )
 
     __table_args__ = (
         Index("idx_messages_chat_id", "chat_id"),
@@ -129,7 +139,17 @@ class Message(Base):
 
 
 class MessageVersion(Base):
-    """Historical text versions for edited messages."""
+    """Earlier versions of edited messages: the text, its formatting, and who saw it.
+
+    ``entities`` is the version's formatting as a JSON list, the shape of
+    ``raw_data["entities"]`` (022; NULL for rows from before it and for a text
+    with no formatting). ``rich_message`` is a Rich Text Editor message's block
+    tree as JSON, the shape of ``raw_data["rich_message"]`` (022). ``source`` is
+    the path that wrote the row (022): ``listener``, ``sync``, ``backup`` or
+    ``import``; NULL for older rows, which is unknown. Only the listener sees
+    each edit as it happens; the other paths read the text current at that
+    moment, so edits between two reads leave no row.
+    """
 
     __tablename__ = "message_versions"
 
@@ -140,6 +160,9 @@ class MessageVersion(Base):
     date: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     change_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     captured_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow_naive, server_default=func.now())
+    entities: Mapped[str | None] = mapped_column(Text)  # JSON string
+    source: Mapped[str | None] = mapped_column(String(16))
+    rich_message: Mapped[str | None] = mapped_column(Text)  # JSON string
 
     message: Mapped[Message] = relationship(
         "Message",
@@ -224,6 +247,13 @@ class Media(Base):
     skip_reason: Mapped[str | None] = mapped_column(String(16))
     download_date: Mapped[datetime | None] = mapped_column(DateTime)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, server_default=func.now())
+    # Telegram's id of the photo or document this row holds (023). ``id`` above
+    # is ``{chat_id}_{message_id}_{type}`` and does not change with the file, so
+    # it cannot tell a replaced file from the same one. An edit that replaces
+    # the media changes this id; the row's earlier values then move to
+    # media_versions. NULL for rows from before 023, whose id is read from the
+    # file name (stored_media_file_id), and for media with no file.
+    telegram_file_id: Mapped[str | None] = mapped_column(String(32))
 
     # Relationship to message
     message: Mapped[Message | None] = relationship(
@@ -242,6 +272,110 @@ class Media(Base):
         Index("idx_media_type", "type"),
         Index("idx_media_content_hash", "content_hash"),
         Index("idx_media_chat_type", "chat_id", "type"),
+    )
+
+
+class MediaVersion(Base):
+    """A message's earlier media, kept when an edit replaced the photo or file (023).
+
+    Telegram lets a sender replace a message's media on edit. The ``media`` row
+    always holds the current media; before it takes a new file, its values are
+    copied here, so the old file and everything known about it stay.
+
+    ``media_id`` is the id the media row had. ``date`` is when this media became
+    current, the same value ``message_versions.date`` has for the text shown
+    beside it, so the edit history pairs them. ``captured_at`` is when the
+    archive saw the replacement, and ``source`` the path that saw it (listener,
+    sync or backup). ``first_seen`` is the media row's ``created_at``, and
+    ``skip_reason`` the row's reason for not downloading it. Rows are never
+    updated, except that a file whose download finished after the replacement
+    is filled in.
+    """
+
+    __tablename__ = "media_versions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    message_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    media_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    type: Mapped[str | None] = mapped_column(String(50))
+    telegram_file_id: Mapped[str | None] = mapped_column(String(32))
+    file_path: Mapped[str | None] = mapped_column(Text)
+    file_name: Mapped[str | None] = mapped_column(String(255))
+    file_size: Mapped[int | None] = mapped_column(BigInteger)
+    mime_type: Mapped[str | None] = mapped_column(String(100))
+    width: Mapped[int | None] = mapped_column(Integer)
+    height: Mapped[int | None] = mapped_column(Integer)
+    duration: Mapped[int | None] = mapped_column(Integer)
+    content_hash: Mapped[str | None] = mapped_column(String(64))
+    downloaded: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    download_date: Mapped[datetime | None] = mapped_column(DateTime)
+    skip_reason: Mapped[str | None] = mapped_column(String(16))
+    first_seen: Mapped[datetime | None] = mapped_column(DateTime)
+    date: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    captured_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow_naive)
+    source: Mapped[str | None] = mapped_column(String(16))
+
+    message: Mapped[Message] = relationship(
+        "Message",
+        back_populates="media_versions",
+        primaryjoin="and_(MediaVersion.message_id==Message.id, MediaVersion.chat_id==Message.chat_id)",
+        foreign_keys="[MediaVersion.message_id, MediaVersion.chat_id]",
+    )
+
+    __table_args__ = (
+        # Inert on SQLite like message_versions' CASCADE: the explicit deletes
+        # in delete_message and the chat cleanup do the work.
+        ForeignKeyConstraint(
+            ["message_id", "chat_id"],
+            ["messages.id", "messages.chat_id"],
+            name="fk_media_versions_message",
+            ondelete="CASCADE",
+        ),
+        Index("idx_media_versions_message", "chat_id", "message_id"),
+    )
+
+
+class MessageSnapshot(Base):
+    """A later state of a message's poll or link preview (024).
+
+    ``raw_data["poll"]`` and ``raw_data["webpage"]`` keep the state first
+    captured and never change. When a later read shows another state (votes,
+    results or closing for a poll; the card's fields for a preview), a row is
+    added here. Nothing is written when the state matches the newest one kept.
+    Live locations are not followed.
+
+    ``kind`` is ``poll`` or ``preview``. ``payload`` is the whole state as JSON,
+    the shape of ``raw_data["poll"]`` or ``raw_data["webpage"]``.
+    ``observed_at`` is when the archive saw it, and ``source`` the path that saw
+    it: ``listener``, ``sync`` or ``backup``. Rows are never updated.
+    """
+
+    __tablename__ = "message_snapshots"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    message_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    payload: Mapped[str] = mapped_column(Text, nullable=False)  # JSON string
+    observed_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow_naive)
+    source: Mapped[str | None] = mapped_column(String(16))
+
+    message: Mapped[Message] = relationship(
+        "Message",
+        back_populates="snapshots",
+        primaryjoin="and_(MessageSnapshot.message_id==Message.id, MessageSnapshot.chat_id==Message.chat_id)",
+        foreign_keys="[MessageSnapshot.message_id, MessageSnapshot.chat_id]",
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["message_id", "chat_id"],
+            ["messages.id", "messages.chat_id"],
+            name="fk_message_snapshots_message",
+            ondelete="CASCADE",
+        ),
+        Index("idx_message_snapshots_message", "chat_id", "message_id"),
     )
 
 

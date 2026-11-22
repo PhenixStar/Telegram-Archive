@@ -40,6 +40,10 @@ GETTING STARTED:
      telegram-archive import -p /path/to/export -c -1001234567890 --merge
      telegram-archive import -p /path/to/chat_folder -c 123  # HTML (per-chat export)
 
+  5. Maintenance (explicit, never run automatically):
+     telegram-archive backfill-details           # Dry run: edit flags older releases lacked
+     telegram-archive backfill-details --apply   # Fill them
+
 LOCAL DEVELOPMENT:
 
   Use --data-dir to specify an alternative data location (default: /data):
@@ -187,6 +191,25 @@ For more information, visit: https://github.com/GeiserX/Telegram-Archive
         "--force", action="store_true",
         help="Re-check gaps an earlier run already found empty (deleted messages)",
     )
+
+    # Backfill details command (explicit only: never run by a backup or the scheduler)
+    details_parser = subparsers.add_parser(
+        "backfill-details",
+        help="Fill from Telegram the edit flags older releases did not keep",
+        description=(
+            "Messages archived before the edit_hide flag was kept show a pencil "
+            "when only a reaction moved their edit time. This asks Telegram for "
+            "those messages again, in batches of 100, and fills only the missing "
+            "flag, for the edit time the archive holds: text, dates, versions "
+            "and every other stored field stay as they are. A message whose edit "
+            "time moved since is left for the next sync, which records it as an "
+            "edit. Messages Telegram no longer serves are counted and skipped. "
+            "Run it again to resume; a second run fills nothing new. It is a dry "
+            "run unless given --apply."
+        ),
+    )
+    details_parser.add_argument("-c", "--chat-id", type=int, help="Only this chat (default: every chat)")
+    details_parser.add_argument("--apply", action="store_true", help="Write the changes (default: dry run)")
 
     return parser
 
@@ -347,6 +370,36 @@ async def run_fill_gaps_cmd(args) -> int:
         return 1
 
 
+async def run_backfill_details_cmd(args) -> int:
+    """Re-read old edited messages and fill the edit flag older releases did not keep."""
+    from .config import Config, setup_logging
+    from .telegram_backup import run_backfill_details
+
+    try:
+        config = Config()
+        setup_logging(config)
+        summary = await run_backfill_details(config, chat_id=args.chat_id, apply=args.apply)
+    except Exception as e:
+        # The type only: Telethon error text can carry a peer or a phone.
+        print(f"Details backfill failed: {type(e).__name__}", file=sys.stderr)
+        return 1
+    prefix = "" if args.apply else "[DRY RUN] "
+    edits = summary["edits"]
+    print(f"\n{prefix}Details backfill complete:")
+    print(f"  Edit flags filled, hidden:       {edits['hidden']}")
+    print(f"  Edit flags filled, shown:        {edits['shown']}")
+    print(f"  Edits with a later edit time:    {edits['date_changed']}")
+    print(f"  Edit flags filled meanwhile:     {edits['already_filled']}")
+    print(f"  Edits not served:                {edits['not_served']}")
+    print(f"  Chats scanned:                   {summary['chats_scanned']}")
+    print(f"  Chats Telegram no longer serves: {summary['chats_unavailable']}")
+    print(f"  Errors:                          {summary['errors']}")
+    if summary["flood_wait_seconds"]:
+        print(f"  Stopped by a FloodWait of {summary['flood_wait_seconds']}s; run again later")
+        return 1
+    return 1 if summary["errors"] else 0
+
+
 def run_auth(args) -> int:
     """Run authentication setup."""
     from .setup_auth import main as auth_main
@@ -412,6 +465,8 @@ def main() -> int:
         return asyncio.run(run_import(args))
     elif args.command == "fill-gaps":
         return asyncio.run(run_fill_gaps_cmd(args))
+    elif args.command == "backfill-details":
+        return asyncio.run(run_backfill_details_cmd(args))
     else:
         parser.print_help()
         return 0

@@ -241,18 +241,20 @@ async def test_update_message_text_is_idempotent(sqlite_adapter):
 
 
 @pytest.mark.asyncio
-async def test_update_message_text_same_text_updates_edit_date_without_version(sqlite_adapter):
+async def test_update_message_text_same_text_is_not_an_edit(sqlite_adapter):
+    """Telegram moves edit_date for a reaction-only change: same text and formatting is no edit."""
     await sqlite_adapter.insert_message(
         {"id": 28, "chat_id": 300, "date": datetime(2026, 6, 26, 10, 0), "text": "original"}
     )
 
     reaction_edit_date = datetime(2026, 6, 26, 10, 15)
-    await sqlite_adapter.update_message_text(300, 28, "original", reaction_edit_date)
+    outcome = await sqlite_adapter.update_message_text(300, 28, "original", reaction_edit_date)
 
     message = await _get_message(sqlite_adapter, 28, 300)
     versions = await _get_versions(sqlite_adapter, 28, 300)
+    assert outcome == "noop"
     assert message.text == "original"
-    assert message.edit_date == reaction_edit_date
+    assert message.edit_date is None
     assert versions == []
 
 
@@ -420,7 +422,8 @@ async def test_repeated_upsert_with_same_edit_date_is_idempotent(sqlite_adapter)
 
 
 @pytest.mark.asyncio
-async def test_upsert_same_text_updates_edit_date_without_version(sqlite_adapter):
+async def test_upsert_same_text_never_bumps_edit_date(sqlite_adapter):
+    """A re-scan whose only change is a reaction-moved edit_date is no edit (no phantom pencil)."""
     await sqlite_adapter.insert_message(
         {"id": 29, "chat_id": 300, "date": datetime(2026, 6, 26, 12, 0), "text": "original"}
     )
@@ -439,7 +442,7 @@ async def test_upsert_same_text_updates_edit_date_without_version(sqlite_adapter
     message = await _get_message(sqlite_adapter, 29, 300)
     versions = await _get_versions(sqlite_adapter, 29, 300)
     assert message.text == "original"
-    assert message.edit_date == reaction_edit_date
+    assert message.edit_date is None
     assert versions == []
 
 
@@ -543,7 +546,10 @@ async def test_get_message_versions_returns_dicts(sqlite_adapter):
     assert versions[0]["chat_id"] == 300
     assert "id" not in versions[0]
     assert "change_hash" not in versions[0]
-    assert "captured_at" not in versions[0]
+    # The edit history says when the archive saw a version and which path saw it.
+    assert versions[0]["captured_at"] is not None
+    assert "source" in versions[0]
+    assert "entities" in versions[0]
     assert [version["text"] for version in versions] == ["v2", "v1"]
     assert [version["date"] for version in versions] == [
         datetime(2026, 6, 26, 14, 5),

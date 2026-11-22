@@ -5,17 +5,21 @@ Catches events as they happen and updates the local database immediately.
 Safety features:
 - LISTEN_EDITS: Apply text edits (default: true, safe)
 - LISTEN_DELETIONS: Delete messages (default: false, opt-in mirror mode)
-- Mass operation detection: Blocks bulk edits/deletions to protect data
+- Mass operation detection: Blocks bulk deletions to protect data
 
-Mass operation protection is rate limiting, not buffering. Operations under
-the threshold are applied immediately; disable LISTEN_DELETIONS to guarantee
-Telegram deletions never remove archived messages.
+Mass operation protection is rate limiting, not buffering, and covers
+deletions only. An edit keeps the earlier text and its formatting as a
+version, so edits are never limited. Deletions under the threshold are
+applied immediately; disable LISTEN_DELETIONS to guarantee Telegram deletions
+never remove archived messages.
 """
 
 import asyncio
 import json
 import logging
 import os
+import time
+import weakref
 from collections import deque
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -27,6 +31,7 @@ from telethon.tl.types import (
     MessageMediaGeo,
     MessageMediaPhoto,
     MessageMediaPoll,
+    UpdateMessagePoll,
     UpdatePinnedChannelMessages,
     UpdatePinnedMessages,
     User,
@@ -42,15 +47,21 @@ from .message_utils import (
     compute_file_hash,
     download_and_shard_media,
     extract_extended_media_details,
+    extract_media_poll,
+    extract_poll_state,
     extract_topic_id,
     extract_webpage_preview,
     finalize_atomic_download,
+    media_file_id,
+    media_read_date,
+    message_edit_hide,
+    message_formatting,
     sanitize_media_filename,
     sender_display_name,
     utcnow_naive,
 )
 from .realtime import NotificationType, RealtimeNotifier
-from .rich_message import effective_message_text, render_rich_message, rich_message_of, rich_message_payload
+from .rich_message import effective_message_text
 from .telegram_backup import call_with_flood_retry, complete_rich_message
 from .update_state import remember_saved_state, resume_saved_state
 
@@ -61,10 +72,47 @@ logger = logging.getLogger(__name__)
 # listener as running only while that stamp is fresh (src/status.py).
 LISTENER_HEARTBEAT_SECONDS = 30
 
+# The UpdateMessagePoll lookup cache (TelegramListener._poll_messages): how many
+# polls it holds, and how long a poll not found in the archive is not looked up
+# again.
+POLL_LOOKUP_CACHE_SIZE = 4096
+POLL_LOOKUP_MISS_SECONDS = 600
+
+# The media fields an edit frame carries: the messages API's nested media row.
+_FRAME_MEDIA_KEYS = ("id", "type", "file_path", "file_name", "file_size", "mime_type", "width", "height", "duration")
+
+# The bytes an edit frame's data may take with its entities and its media.
+# PostgreSQL's NOTIFY payload stops at 8000 bytes, and the frame adds its
+# envelope. The notifier cuts a text over this many characters.
+_EDIT_FRAME_BUDGET = 6000
+_NOTIFY_TEXT_LIMIT = 500
+
+
+def _bounded_edit_frame(frame: dict) -> dict:
+    """``frame`` without the optional keys that would not fit a NOTIFY payload.
+
+    Entities describe the whole text, so a text the notifier will cut goes
+    without them; then entities, then media, are dropped while the frame is
+    over ``_EDIT_FRAME_BUDGET``. The viewer keeps what it shows for a missing
+    key until its next refresh. The text is never dropped.
+    """
+    frame = dict(frame)
+    if len(frame.get("new_text") or "") > _NOTIFY_TEXT_LIMIT:
+        frame.pop("entities", None)
+    for key in ("entities", "media"):
+        if key in frame and len(json.dumps(frame, default=str).encode("utf-8")) > _EDIT_FRAME_BUDGET:
+            frame.pop(key)
+    return frame
+
 
 class MassOperationProtector:
     """
-    Rate-limiting protection against mass deletions/edits.
+    Rate-limiting protection against mass deletions.
+
+    Only deletions pass through it. Edits are never rate limited: an edit keeps
+    the earlier text and its formatting as a version, and Telegram sends many
+    reaction changes as edit events, which would use up the budget and drop
+    real text edits.
 
     HOW IT WORKS:
     - Uses a sliding time window to count operations per chat
@@ -239,7 +287,9 @@ class TelegramListener:
     Designed to run alongside the scheduled backup process.
 
     RATE LIMITING PROTECTION:
-    Uses a sliding window to limit operations per chat. Normal usage (deleting
+    Uses a sliding window to limit deletions per chat. Edits are not limited,
+    since an edit keeps the earlier text and its formatting as a version.
+    Normal usage (deleting
     a few messages) works instantly. Mass operations (deleting 50+ messages)
     are blocked after the threshold, protecting most of your backup.
 
@@ -296,11 +346,25 @@ class TelegramListener:
         # The listener state values last written by _write_listener_state.
         self._written_state: dict[str, str] = {}
 
+        # UpdateMessagePoll names a poll, not a message. poll id -> (expiry on the
+        # monotonic clock or None, the archived (chat_id, message_id,
+        # reply_to_top_id) that hold it; the topic keeps SKIP_TOPIC_IDS in force).
+        # Finding a poll scans the messages table, so the answer is kept: a found
+        # poll until it leaves the cache, a poll not archived (yet) for
+        # POLL_LOOKUP_MISS_SECONDS.
+        self._poll_messages: dict[int, tuple[float | None, list[tuple[int, int, int | None]]]] = {}
+        # One lock per message for the handlers that write its media (_message_media_lock).
+        self._media_locks: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
+
         # Statistics
         self.stats = {
             "edits_received": 0,
             "edits_applied": 0,
-            "edits_skipped": 0,  # No-op edits (already current / not archived)
+            "edits_skipped": 0,  # No-op edits (already current / older evidence)
+            # Edits of a message the archive had not stored yet, stored through
+            # the new-message path. No live frame for them.
+            "edits_stored_as_new": 0,
+            "snapshots_kept": 0,  # Later poll or link-preview states kept (message_snapshots)
             "deletions_received": 0,
             "deletions_applied": 0,
             "deletions_skipped": 0,  # Skipped due to LISTEN_DELETIONS=false
@@ -870,6 +934,141 @@ class TelegramListener:
                 # runs every 30 seconds.
                 logger.debug(f"Could not write the listener state: {type(e).__name__}")
 
+    async def _store_message_media(self, message, chat_id: int, media_type: str) -> dict | None:
+        """Download a stored message's media and write its row; the live frame's media dict, or None.
+
+        The message row must exist first (the media table's foreign key). Runs
+        for a new message and for an edit that replaced the media. Returns the
+        nested media dict the viewer's live row uses, or None when nothing was
+        written (LISTEN_NEW_MESSAGES_MEDIA off, SKIP_MEDIA, filtered, too large,
+        failed, or newer media already stored by another writer).
+        """
+        if not (self.config.listen_new_messages_media and self.config.should_download_media_for_chat(chat_id)):
+            return None
+        try:
+            download_result = await self._download_media(message, chat_id)
+            if not download_result:
+                return None
+            media_path, media_file_name, content_hash = download_result
+            # Create media record (FK to messages now satisfied)
+            media_id = f"{chat_id}_{message.id}_{media_type}"
+            written = await self.db.insert_media(
+                {
+                    "id": media_id,
+                    "message_id": message.id,
+                    "chat_id": chat_id,
+                    "type": media_type,
+                    "file_path": media_path,
+                    "file_name": media_file_name,
+                    "content_hash": content_hash,
+                    "downloaded": True,
+                    "download_date": datetime.utcnow(),
+                    # The file's identity: the row is written only where this
+                    # file belongs, else it is kept as an earlier media.
+                    "telegram_file_id": media_file_id(message.media),
+                    "version_date": media_read_date(message),
+                    "version_source": "listener",
+                }
+            )
+            if written is None:
+                return None
+            logger.debug("📎 Downloaded media")
+            # Mirror the DB row: insert_media leaves file_size/mime_type/width/
+            # height/duration as None in this path (not passed above), so the
+            # live row matches what the next poll will return.
+            return {
+                "id": media_id,
+                "type": media_type,
+                "file_path": media_path,
+                "file_name": media_file_name,
+                "file_size": None,
+                "mime_type": None,
+                "width": None,
+                "height": None,
+                "duration": None,
+            }
+        except Exception as e:
+            logger.warning(f"Failed to download media for a message: {type(e).__name__}")
+            return None
+
+    async def _keep_replaced_media(self, message, chat_id: int) -> str | None:
+        """The media type when an edit replaced this message's photo or file, else None.
+
+        Asks ``keep_replaced_media`` with the file id the message carries now.
+        When the archived row holds another file, it is kept as a media version
+        (with the text it was shown beside) and comes back empty. Runs before
+        the edit's text is applied, so both versions carry the date the old
+        state began. The new file is fetched by _store_message_media.
+        """
+        media = getattr(message, "media", None)
+        if not media:
+            return None
+        media_type = self._get_media_type(media)
+        telegram_file_id = media_file_id(media)
+        if not media_type or telegram_file_id is None:
+            return None
+        replaced = await self.db.keep_replaced_media(
+            chat_id,
+            message.id,
+            media_type,
+            telegram_file_id,
+            source="listener",
+            edit_date=getattr(message, "edit_date", None),
+            edit_hide=message_edit_hide(message),
+        )
+        return media_type if replaced is True else None
+
+    def _message_media_lock(self, chat_id: int, message_id: int) -> asyncio.Lock:
+        """One lock per message for the handlers that write its media.
+
+        Telethon runs handlers concurrently, so an edit can arrive while the
+        new-message handler is still downloading the first file, or while an
+        earlier edit downloads its own. Without the lock the edit finds no media
+        row (or an old one) and the file it brings is never kept. Weak values: a
+        lock no handler holds goes away with its last user.
+        """
+        key = (chat_id, message_id)
+        lock = self._media_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._media_locks[key] = lock
+        return lock
+
+    def _remember_poll_message(self, poll: dict | None, chat_id: int, message_id: int, topic_id: int | None) -> None:
+        """Note which archived message holds a poll, and its forum topic, for the poll updates that name only the poll."""
+        poll_id = poll.get("id") if isinstance(poll, dict) else None
+        if not isinstance(poll_id, int):
+            return
+        _, known = self._poll_messages.get(poll_id, (None, []))
+        if (chat_id, message_id, topic_id) not in known:
+            known = [*known, (chat_id, message_id, topic_id)]
+        self._poll_messages[poll_id] = (None, known)
+        self._trim_poll_messages()
+
+    def _trim_poll_messages(self) -> None:
+        while len(self._poll_messages) > POLL_LOOKUP_CACHE_SIZE:
+            self._poll_messages.pop(next(iter(self._poll_messages)))
+
+    async def _archived_poll_messages(self, poll_id: int) -> list[tuple[int, int, int | None]]:
+        """The archived (chat_id, message_id, topic id) that hold the poll (``find_poll_messages``), cached."""
+        cached = self._poll_messages.get(poll_id)
+        now = time.monotonic()
+        if cached is not None and (cached[0] is None or cached[0] > now):
+            return cached[1]
+        found = await self.db.find_poll_messages(poll_id)
+        self._poll_messages[poll_id] = (None if found else now + POLL_LOOKUP_MISS_SECONDS, found)
+        self._trim_poll_messages()
+        return found
+
+    async def _keep_snapshots(self, chat_id: int, message_id: int, observed: dict[str, dict]) -> None:
+        """Keep the poll or link-preview state an event shows when it differs from the newest kept."""
+        if not observed:
+            return
+        written = await self.db.record_message_snapshots(chat_id, message_id, observed, source="listener")
+        if isinstance(written, list) and written:
+            self.stats["snapshots_kept"] += len(written)
+            logger.debug("🗳️ Kept a later state (%s)", ", ".join(written))
+
     def _register_handlers(self) -> None:
         """Register Telethon event handlers."""
 
@@ -906,24 +1105,67 @@ class TelegramListener:
                 whole = await complete_rich_message(self.client, message)
                 new_text = effective_message_text(message)
                 edit_date = message.edit_date
+                edit_hide = message_edit_hide(message)
+                formatting = message_formatting(message)
 
-                # Check rate limit before applying
-                allowed, reason = self._protector.check_operation(chat_id, "edit")
+                # Edits are never rate limited: an edit keeps the earlier text
+                # and its formatting as a version, and Telegram sends reaction
+                # changes as edit events, which must not use up the deletion
+                # budget. Waits for a download of this message's media still
+                # running in another handler, so the check below sees its row.
+                frame_media = None
+                async with self._message_media_lock(chat_id, message.id):
+                    # An edit can replace the photo or file. The old media is kept
+                    # as a version BEFORE the text moves, so the old media and the
+                    # old text carry the same date in the edit history.
+                    replaced_media_type = await self._keep_replaced_media(message, chat_id)
 
-                if not allowed:
-                    self.stats["operations_discarded"] += 1
+                    # Apply the edit immediately; count and broadcast only when the
+                    # archive actually changed, so stats stay honest and the viewer
+                    # never displays text the archive rejected as stale.
+                    outcome = await self.db.update_message_text(
+                        chat_id=chat_id,
+                        message_id=message.id,
+                        new_text=new_text,
+                        edit_date=edit_date,
+                        text_may_be_truncated=not whole,
+                        edit_hide=edit_hide,
+                        formatting=formatting,
+                        source="listener",
+                        media_changed=replaced_media_type is not None,
+                    )
+                    # The new file, beside the kept one, under the same rules as a
+                    # new message's media (SKIP_MEDIA, size, type filters).
+                    if replaced_media_type is not None:
+                        frame_media = await self._store_message_media(message, chat_id, replaced_media_type)
+
+                # A poll's votes or closing, or a link preview Telegram filled in
+                # or changed: kept beside the first capture whatever the text did.
+                # A message not archived yet is stored below with both.
+                if outcome != "not_found":
+                    observed = {}
+                    poll_state = extract_media_poll(message.media)
+                    if poll_state is not None:
+                        observed["poll"] = poll_state
+                        self._remember_poll_message(poll_state, chat_id, message.id, extract_topic_id(message))
+                    preview_state = extract_webpage_preview(message)
+                    if preview_state is not None:
+                        observed["preview"] = preview_state
+                    await self._keep_snapshots(chat_id, message.id, observed)
+
+                if outcome == "not_found":
+                    # The archive has not stored this message yet: the backup has
+                    # not reached it, or it arrived while the listener was away.
+                    # Dropping the edit would lose the newest text, so store the
+                    # message now through the new-message path, with its current
+                    # text and edit_date. That path makes its own scope checks
+                    # (LISTEN_NEW_MESSAGES included). backfill=True stores it
+                    # quietly: the message is not new, and a reaction to an old
+                    # message arrives as an edit too.
+                    logger.debug("📝 Edit of a message not archived yet, storing it")
+                    if not await on_new_message(event, backfill=True):
+                        self.stats["edits_skipped"] += 1
                     return
-
-                # Apply the edit immediately; count and broadcast only when the
-                # archive actually changed, so stats stay honest and the viewer
-                # never displays text the archive rejected as stale.
-                outcome = await self.db.update_message_text(
-                    chat_id=chat_id,
-                    message_id=message.id,
-                    new_text=new_text,
-                    edit_date=edit_date,
-                    text_may_be_truncated=not whole,
-                )
                 if outcome != "applied":
                     self.stats["edits_skipped"] += 1
                     logger.debug("📝 Edit skipped (%s)", outcome)
@@ -933,15 +1175,20 @@ class TelegramListener:
                 logger.debug("📝 Edit applied")
 
                 # Notify viewer of the update
-                await self._notify_update(
-                    "edit",
-                    {
-                        "chat_id": chat_id,
-                        "message_id": message.id,
-                        "new_text": new_text,
-                        "edit_date": edit_date.isoformat() if edit_date else None,
-                    },
-                )
+                edit_frame = {
+                    "chat_id": chat_id,
+                    "message_id": message.id,
+                    "new_text": new_text,
+                    "edit_date": edit_date.isoformat() if edit_date else None,
+                    "edit_hide": edit_hide,
+                    # The edit may have changed only the formatting.
+                    "entities": formatting.get("entities"),
+                }
+                # The edit replaced the photo or file and the new one was fetched:
+                # the frame carries it in the new_message frame's nested shape.
+                if frame_media is not None:
+                    edit_frame["media"] = {key: frame_media.get(key) for key in _FRAME_MEDIA_KEYS}
+                await self._notify_update("edit", _bounded_edit_frame(edit_frame))
 
             except Exception as e:
                 self.stats["errors"] += 1
@@ -1030,14 +1277,25 @@ class TelegramListener:
                     self._log_blocked_deletions(blocked_ids)
 
         @self.client.on(events.NewMessage)
-        async def on_new_message(event: events.NewMessage.Event) -> None:
+        async def on_new_message(event: events.NewMessage.Event, *, backfill: bool = False) -> bool:
             """
             Handle new messages.
 
             If LISTEN_NEW_MESSAGES is enabled, saves messages to database in real-time.
             Otherwise, just tracks chat IDs for edits/deletions.
+
+            on_message_edited also calls it, with its MessageEdited event (a
+            NewMessage event subclass) and ``backfill=True``, for an edit of a
+            message the archive has not stored yet. A back-fill stores the
+            message exactly the same way but announces nothing: no NEW_MESSAGE
+            notification (so no viewer row or push for an old message) and no
+            new_messages_* counts; it counts in edits_stored_as_new instead.
+
+            Returns True when the message row was written (Telethon ignores it;
+            the edit handler counts with it).
             """
             self._last_update_at = datetime.now(UTC)
+            stored = False
             try:
                 chat_id = self._get_marked_id(event.chat_id)
 
@@ -1049,7 +1307,7 @@ class TelegramListener:
 
                 # Skip if not in tracked chats
                 if not self._should_process_chat(chat_id):
-                    return
+                    return False
 
                 # Save the message to database
                 message = event.message
@@ -1061,13 +1319,14 @@ class TelegramListener:
                 # Skip messages in excluded forum topics
                 if self.config.should_skip_topic(chat_id, reply_to_top_id):
                     logger.debug(f"⏭️ Skipping message in excluded topic {reply_to_top_id}: chat={chat_id}")
-                    return
+                    return False
 
-                self.stats["new_messages_received"] += 1
+                if not backfill:
+                    self.stats["new_messages_received"] += 1
 
                 # If LISTEN_NEW_MESSAGES is disabled, just track for edits/deletions
                 if not self.config.listen_new_messages:
-                    return
+                    return False
 
                 # Ensure chat exists in database (prevents FK violation for new chats)
                 chat_entity = await event.get_chat()
@@ -1127,24 +1386,24 @@ class TelegramListener:
                     "reply_to_text": None,
                     "forward_from_id": None,  # Will be filled by next backup if needed
                     "edit_date": message.edit_date,
+                    "edit_hide": message_edit_hide(message),
                     "raw_data": {},
                     "is_outgoing": 1 if message.out else 0,
                     # A tree still cut short: an archived text that starts with this one stays.
                     "text_may_be_truncated": not whole,
+                    # The path named on any version this read writes.
+                    "version_source": "listener",
                 }
 
-                # Rich Text Editor messages (upstream #471): the wire text is
-                # empty and the content is a block tree. Render it into the same
-                # text + raw_text/entities contract the sweep uses, and keep the
-                # tree itself.
-                rich = rich_message_of(message)
-                if rich is not None:
-                    rich_text, rich_entities = render_rich_message(rich)
-                    message_data["text"] = rich_text
-                    message_data["raw_data"]["raw_text"] = rich_text
-                    if rich_entities:
-                        message_data["raw_data"]["entities"] = rich_entities
-                    message_data["raw_data"]["rich_message"] = rich_message_payload(rich)
+                # Formatting, the same contract as the sweep writer: raw_text
+                # beside the entities that index into it, a Rich Text Editor
+                # message rendered into that contract with its tree kept. An
+                # empty list says "no formatting", so a later edit that only
+                # adds some is an edit (an absent key reads as unknown).
+                formatting = message_formatting(message)
+                if "rich_message" in formatting:
+                    message_data["text"] = formatting["raw_text"]
+                message_data["raw_data"].update(formatting)
 
                 # Capture grouped_id for album detection (multiple photos/videos sent together)
                 if message.grouped_id:
@@ -1166,67 +1425,47 @@ class TelegramListener:
                     extended_kind, extended_details = extended_media
                     message_data["raw_data"][extended_kind] = extended_details
 
+                # A poll's question, answers and tally, the sweep's first-capture
+                # shape; a later poll update that names only the poll finds it.
+                poll_state = extract_media_poll(message.media)
+                if poll_state is not None:
+                    message_data["raw_data"]["poll"] = poll_state
+                    self._remember_poll_message(poll_state, chat_id, message.id, reply_to_top_id)
+
                 # v6.0.0: Detect media type for logging (download happens after message insert)
                 media_type = None
                 if message.media:
                     media_type = self._get_media_type(message.media)
 
-                # Insert the message FIRST (required for FK constraint on media table)
-                await self.db.insert_message(message_data)
-                self.stats["new_messages_saved"] += 1
+                # Held until the media row is written: an edit of this message
+                # arriving meanwhile waits, and then finds the row.
+                async with self._message_media_lock(chat_id, message.id):
+                    # Insert the message FIRST (required for FK constraint on media table)
+                    await self.db.insert_message(message_data)
+                    stored = True
+                    if backfill:
+                        self.stats["edits_stored_as_new"] += 1
+                    else:
+                        self.stats["new_messages_saved"] += 1
 
-                # v6.0.0: Handle media - create Media record AFTER message exists
-                # ws_media mirrors the API row's nested media dict for the WS notify payload
-                # below; stays None when media wasn't downloaded/inserted (DB has no record then either).
-                ws_media = None
-                if media_type:
-                    # Download media immediately if enabled
-                    if self.config.listen_new_messages_media and self.config.should_download_media_for_chat(chat_id):
-                        try:
-                            download_result = await self._download_media(message, chat_id)
-                            if download_result:
-                                media_path, media_file_name, content_hash = download_result
-                                # Create media record (FK to messages now satisfied)
-                                media_id = f"{chat_id}_{message.id}_{media_type}"
-                                await self.db.insert_media(
-                                    {
-                                        "id": media_id,
-                                        "message_id": message.id,
-                                        "chat_id": chat_id,
-                                        "type": media_type,
-                                        "file_path": media_path,
-                                        "file_name": media_file_name,
-                                        "content_hash": content_hash,
-                                        "downloaded": True,
-                                        "download_date": datetime.utcnow(),
-                                    }
-                                )
-                                # Mirror the DB row: insert_media leaves file_size/mime_type/width/
-                                # height/duration as None in this path (not passed above), so the
-                                # WS row matches what the next poll will return.
-                                ws_media = {
-                                    "id": media_id,
-                                    "type": media_type,
-                                    "file_path": media_path,
-                                    "file_name": media_file_name,
-                                    "file_size": None,
-                                    "mime_type": None,
-                                    "width": None,
-                                    "height": None,
-                                    "duration": None,
-                                }
-                                logger.debug(f"📎 Downloaded media: {media_path}")
-                        except Exception as e:
-                            logger.warning(f"Failed to download media for message {message.id}: {e}")
+                    # v6.0.0: Handle media - create Media record AFTER message exists
+                    # ws_media mirrors the API row's nested media dict for the WS notify payload
+                    # below; stays None when media wasn't downloaded/inserted (DB has no record then either).
+                    ws_media = await self._store_message_media(message, chat_id, media_type) if media_type else None
 
                 # Send real-time notification (enriched to mirror the API row shape so the
                 # viewer can render sender name + media immediately instead of a bare row
                 # until the next poll: flat user fields + nested media dict). message_data
                 # itself is left untouched since it was already passed to db.insert_message.
-                # The truncation flag is a rule for the writer, not a row field.
-                if self._notifier:
+                # The truncation flag and the version source are rules for the
+                # writer, not row fields. A back-fill announces nothing.
+                if self._notifier and not backfill:
                     ws_message = {
-                        **{key: value for key, value in message_data.items() if key != "text_may_be_truncated"},
+                        **{
+                            key: value
+                            for key, value in message_data.items()
+                            if key not in ("text_may_be_truncated", "version_source")
+                        },
                         "first_name": sender_user["first_name"] if sender_user else None,
                         "last_name": sender_user["last_name"] if sender_user else None,
                         "username": sender_user["username"] if sender_user else None,
@@ -1237,11 +1476,15 @@ class TelegramListener:
                 # Log the new message (no text content — avoid leaking message
                 # bodies into persistent logs)
                 media_indicator = f" [{media_type}]" if media_type else ""
-                logger.info(f"📩 New message saved: chat={chat_id} msg={message.id}{media_indicator}")
+                if backfill:
+                    logger.info(f"📩 Message stored from an edit{media_indicator}")
+                else:
+                    logger.info(f"📩 New message saved: chat={chat_id} msg={message.id}{media_indicator}")
 
             except Exception as e:
                 self.stats["errors"] += 1
                 logger.error(f"Error in new message handler: {e}", exc_info=True)
+            return stored
 
         # ChatAction handler - tracks chat metadata changes
         @self.client.on(events.ChatAction)
@@ -1455,6 +1698,35 @@ class TelegramListener:
             except Exception as e:
                 self.stats["errors"] += 1
                 logger.error(f"Error in pin handler: {e}", exc_info=True)
+
+        @self.client.on(events.Raw(types=[UpdateMessagePoll]))
+        async def on_message_poll(event) -> None:
+            """A poll's votes changed (UpdateMessagePoll), under LISTEN_EDITS.
+
+            The update may carry the results alone. It names only the poll, so
+            every archived message holding the poll is a target. Each gets a
+            snapshot row when the state differs from the newest kept. A poll's
+            closing reaches on_message_edited as well. Never logs ids,
+            questions or answers.
+            """
+            self._last_update_at = datetime.now(UTC)
+            if not self.config.listen_edits:
+                return
+            try:
+                poll_id = getattr(event, "poll_id", None)
+                state = extract_poll_state(getattr(event, "poll", None), getattr(event, "results", None))
+                if state.get("results") is None and "answers" not in state:
+                    return
+                if not isinstance(poll_id, int):
+                    return
+                for chat_id, message_id, topic_id in await self._archived_poll_messages(poll_id):
+                    # The same scope as an edit: the chat, and the forum topic in SKIP_TOPIC_IDS.
+                    if not self._should_process_chat(chat_id) or self.config.should_skip_topic(chat_id, topic_id):
+                        continue
+                    await self._keep_snapshots(chat_id, message_id, {"poll": state})
+            except Exception as e:
+                self.stats["errors"] += 1
+                logger.error(f"Error in poll update handler: {type(e).__name__}")
 
     async def run(self) -> None:
         """

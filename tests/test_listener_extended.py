@@ -1886,8 +1886,8 @@ class TestOnMessageEditedNotification:
         # _notify_update is called, which calls notifier.notify
         notifier.notify.assert_called_once()
 
-    async def test_edit_rate_limited_increments_discarded(self):
-        """When edit is rate-limited, operations_discarded is incremented."""
+    async def test_edits_are_never_rate_limited(self):
+        """Edits do not pass the mass-deletion guard: a burst of edits is applied, none discarded."""
         listener, handlers, db, config = _make_listener_with_handlers(
             mass_operation_threshold=1,
             mass_operation_window_seconds=60,
@@ -1916,7 +1916,8 @@ class TestOnMessageEditedNotification:
         event2.message = msg2
         await handler(event2)
 
-        assert listener.stats["operations_discarded"] >= 1
+        assert listener.stats["operations_discarded"] == 0
+        assert db.update_message_text.await_count == 2
 
 
 # ===========================================================================
