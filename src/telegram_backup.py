@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import random
+import time
 from datetime import UTC, datetime
 
 from telethon import TelegramClient
@@ -50,7 +51,7 @@ from .folder_utils import (
 from .media_errors import is_media_location_error
 from .media_integrity import ShortDownloadError, check_complete_download, declared_document_size, visible_media_root
 from .parallel_download import ParallelDownloader
-from .rich_message import effective_message_text
+from .rich_message import effective_message_text, rich_message_of
 from .telegram_stall_guard import (
     TELEGRAM_CALL_TIMEOUT_SECONDS,
     iter_with_stall_timeout,
@@ -220,6 +221,68 @@ async def iter_messages_with_flood_retry(client, entity, *, min_id=0, **kwargs):
                     MAX_FLOOD_RETRIES,
                 )
             await asyncio.sleep(wait_seconds + 1)  # +1s buffer to avoid boundary re-trigger
+
+
+def _fetched_messages(result) -> list:
+    """The messages a ``messages.getRichMessage`` answer carries, or an empty list."""
+    messages = getattr(result, "messages", None)
+    return list(messages) if isinstance(messages, (list, tuple)) else []
+
+
+async def complete_rich_message(client, message) -> bool:
+    """Swap the whole block tree into a Rich Text Editor message that arrived truncated.
+
+    Telegram ships a long Rich Text Editor message with a partial tree marked
+    ``part=True``; ``messages.getRichMessage`` returns all of it. The fetched
+    tree replaces ``message.rich_message`` in place, so every writer renders
+    the whole text, but only when it is the same message (id), at the same
+    edit (``edit_date``), complete, and starts with the text that arrived (the
+    date has one-second resolution). Never raises for a Telegram message: on
+    any failure the partial tree stays, which still beats none.
+
+    Called directly, not through call_with_flood_retry: the rest of a tree is
+    not worth stalling a sweep message or a listener event through FloodWait
+    sleeps. A FloodWait pauses the fetch on that client (shared by the backup
+    and the listener) for as long as Telegram asked; meanwhile partial trees
+    stay partial without a request.
+
+    Returns False only when a partial tree stays partial.
+    """
+    rich = rich_message_of(message)
+    if rich is None or getattr(rich, "part", None) is not True:
+        return True
+    paused_until = getattr(client, "_ta_rich_message_paused_until", 0.0)
+    if isinstance(paused_until, float) and time.monotonic() < paused_until:
+        return False  # isinstance: mock clients auto-create attributes
+    from telethon.tl.functions.messages import GetRichMessageRequest
+
+    try:
+        result = await client(GetRichMessageRequest(peer=message.peer_id, id=message.id))
+    except (FloodWaitError, FloodPremiumWaitError) as e:
+        # Read again: a request in flight beside this one may have set a longer pause.
+        now = time.monotonic()
+        paused_until = getattr(client, "_ta_rich_message_paused_until", 0.0)
+        paused_until = max(paused_until if isinstance(paused_until, float) else 0.0, now + e.seconds)
+        client._ta_rich_message_paused_until = paused_until
+        logger.warning(f"Partial rich messages stay partial for {round(paused_until - now)}s after a FloodWait")
+        return False
+    except Exception as e:
+        # Type only: an RPC error can name the peer.
+        logger.warning(f"Could not fetch the rest of a partial rich message: {type(e).__name__}")
+        return False
+    arrived = effective_message_text(message)
+    for fetched in _fetched_messages(result):
+        whole = rich_message_of(fetched)
+        if (
+            getattr(fetched, "id", None) == message.id
+            and getattr(fetched, "edit_date", None) == getattr(message, "edit_date", None)
+            and whole is not None
+            and getattr(whole, "part", None) is not True
+            and effective_message_text(fetched).startswith(arrived)
+        ):
+            message.rich_message = whole
+            return True
+    return False
 
 
 class TelegramBackup(BackupMediaMixin, BackupExtractionMixin):
@@ -1496,6 +1559,19 @@ class TelegramBackup(BackupMediaMixin, BackupExtractionMixin):
 
         return grand_total
 
+    async def _process_message(self, message: Message, chat_id: int) -> dict:
+        """Extract one message for the sweep, completing a truncated tree first.
+
+        Telegram delivers a long Rich Text Editor message with a partial block
+        tree (``part=True``); the rest of it is fetched here so the sweep
+        stores the whole text. When the fetch fails the tree stays partial and
+        the row says so, so an archived text that starts with this one stays.
+        """
+        whole = await complete_rich_message(self.client, message)
+        message_data = await super()._process_message(message, chat_id)
+        message_data["text_may_be_truncated"] = not whole
+        return message_data
+
     async def _process_message_isolated(self, message, chat_id: int) -> dict | None:
         """Extract one message, returning None when only that message failed.
 
@@ -1847,10 +1923,19 @@ class TelegramBackup(BackupMediaMixin, BackupExtractionMixin):
                     local_edit_date = local_messages[msg_id]
 
                     if remote_edit_date and remote_edit_date != local_edit_date:
+                        # A Rich Text Editor tree that arrived cut short is
+                        # completed first; when that fails the edit says its
+                        # text may be truncated, so a text that is a prefix of
+                        # the archived one replaces nothing.
+                        whole = await complete_rich_message(self.client, remote_msg)
                         # Update text and edit_date; count only edits the archive
                         # actually accepted (the adapter re-checks under lock).
                         outcome = await self.db.update_message_text(
-                            chat_id, msg_id, effective_message_text(remote_msg), remote_msg.edit_date
+                            chat_id,
+                            msg_id,
+                            effective_message_text(remote_msg),
+                            remote_msg.edit_date,
+                            text_may_be_truncated=not whole,
                         )
                         if outcome == "applied":
                             total_updated += 1

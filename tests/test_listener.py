@@ -4,6 +4,7 @@ Tests for the real-time listener module.
 
 import asyncio
 from datetime import UTC
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -458,6 +459,81 @@ class TestEventHandlers:
             "description": "Article summary",
         }
 
+    @pytest.mark.parametrize("fetch_fails", [False, True], ids=["fetched", "fetch failed"])
+    def test_on_new_message_stores_the_whole_tree_of_a_partial_rich_message(
+        self, listener_with_handlers, full_config, fetch_fails
+    ):
+        """A long Rich Text Editor message arrives truncated (``part=True``); the listener
+        fetches the rest. When the fetch fails, the row says its text may be truncated,
+        so the upsert keeps an archived text that starts with it."""
+        listener, handlers = listener_with_handlers
+        handler = handlers[events.NewMessage]
+
+        from datetime import datetime
+
+        from telethon.tl.types import Message, PageBlockParagraph, PeerChannel, RichMessage, TextBold, TextPlain
+
+        whole = RichMessage(
+            blocks=[
+                PageBlockParagraph(text=TextPlain("first")),
+                PageBlockParagraph(text=TextBold(TextPlain("second"))),
+            ],
+            photos=[],
+            documents=[],
+        )
+        fetched = Message(
+            id=46,
+            peer_id=PeerChannel(1234567890),
+            date=datetime(2025, 1, 1, tzinfo=UTC),
+            message="",
+            rich_message=whole,
+        )
+        listener.client = AsyncMock(return_value=SimpleNamespace(messages=[fetched]))
+        if fetch_fails:
+            listener.client.side_effect = ConnectionError("unreachable")
+
+        event = MagicMock()
+        event.chat_id = -1001234567890
+        msg = MagicMock()
+        msg.reply_to = None
+        msg.id = 46
+        msg.peer_id = PeerChannel(1234567890)
+        msg.sender_id = 111
+        msg.date = datetime(2025, 1, 1, tzinfo=UTC)
+        msg.raw_text = ""
+        msg.text = ""
+        msg.message = ""
+        msg.entities = []
+        msg.rich_message = RichMessage(
+            blocks=[PageBlockParagraph(text=TextPlain("first"))], photos=[], documents=[], part=True
+        )
+        msg.reply_to_msg_id = None
+        msg.edit_date = None
+        msg.out = False
+        msg.grouped_id = None
+        msg.media = None
+        msg.sender = None
+        msg.fwd_from = None
+        event.message = msg
+        chat_entity = MagicMock()
+        chat_entity.title = "Test Chat"
+        chat_entity.username = None
+        chat_entity.first_name = None
+        chat_entity.last_name = None
+        event.get_chat = AsyncMock(return_value=chat_entity)
+
+        asyncio.run(handler(event))
+
+        saved = listener.db.insert_message.call_args[0][0]
+        assert listener.client.call_args.args[0].peer == PeerChannel(1234567890)
+        if fetch_fails:
+            assert saved["text"] == "first" and saved["text_may_be_truncated"] is True
+            return
+        assert saved["text"] == "first\nsecond"
+        assert saved["raw_data"]["entities"] == [{"type": "bold", "offset": 6, "length": 6}]
+        assert "part" not in saved["raw_data"]["rich_message"]
+        assert saved["text_may_be_truncated"] is False
+
     def test_on_new_message_adds_untracked_chat_to_tracking(self, listener_with_handlers, full_config):
         """Test new message from untracked-but-included chat gets added to tracking."""
         listener, handlers = listener_with_handlers
@@ -587,7 +663,107 @@ class TestEventHandlers:
             message_id=42,
             new_text="Updated text",
             edit_date=msg.edit_date,
+            text_may_be_truncated=False,
         )
+
+    def test_on_message_edited_stores_the_whole_tree_of_a_partial_rich_message(self, listener_with_handlers):
+        """An edited long Rich Text Editor message arrives truncated too; the edit
+        carries the whole text."""
+        listener, handlers = listener_with_handlers
+        handler = handlers[events.MessageEdited]
+
+        from datetime import datetime
+
+        from telethon.tl.types import Message, PageBlockParagraph, PeerChannel, RichMessage, TextBold, TextPlain
+
+        edit_date = datetime(2025, 1, 1, tzinfo=UTC)
+        whole = RichMessage(
+            blocks=[
+                PageBlockParagraph(text=TextPlain("first")),
+                PageBlockParagraph(text=TextBold(TextPlain("second"))),
+            ],
+            photos=[],
+            documents=[],
+        )
+        fetched = Message(
+            id=42,
+            peer_id=PeerChannel(1234567890),
+            date=edit_date,
+            message="",
+            rich_message=whole,
+            edit_date=edit_date,
+        )
+        listener.client = AsyncMock(return_value=SimpleNamespace(messages=[fetched]))
+
+        event = MagicMock()
+        event.chat_id = -1001234567890
+        msg = MagicMock()
+        msg.reply_to = None
+        msg.id = 42
+        msg.peer_id = PeerChannel(1234567890)
+        msg.raw_text = ""
+        msg.text = ""
+        msg.message = ""
+        msg.entities = []
+        msg.rich_message = RichMessage(
+            blocks=[PageBlockParagraph(text=TextPlain("first"))], photos=[], documents=[], part=True
+        )
+        msg.edit_date = edit_date
+        event.message = msg
+
+        asyncio.run(handler(event))
+
+        kwargs = listener.db.update_message_text.call_args.kwargs
+        assert kwargs["new_text"] == "first\nsecond"
+        assert kwargs["text_may_be_truncated"] is False
+
+    def test_on_message_edited_of_a_tree_still_partial_lets_the_archive_decide(self, listener_with_handlers):
+        """The rest of a truncated tree could not be fetched: the edit says its text
+        may be truncated, so a text that is a prefix of the archived one is not an
+        edit and the archive keeps what it has."""
+        listener, handlers = listener_with_handlers
+        handler = handlers[events.MessageEdited]
+
+        from datetime import datetime
+
+        from telethon.tl.types import PageBlockParagraph, PeerChannel, RichMessage, TextPlain
+
+        listener.client = AsyncMock(side_effect=ConnectionError("unreachable"))
+        event = MagicMock()
+        event.chat_id = -1001234567890
+        msg = MagicMock()
+        msg.reply_to = None
+        msg.id = 42
+        msg.peer_id = PeerChannel(1234567890)
+        msg.sender_id = 111
+        msg.date = datetime(2025, 1, 1, tzinfo=UTC)
+        msg.raw_text = ""
+        msg.text = ""
+        msg.message = ""
+        msg.entities = []
+        msg.rich_message = RichMessage(
+            blocks=[PageBlockParagraph(text=TextPlain("first"))], photos=[], documents=[], part=True
+        )
+        msg.reply_to_msg_id = None
+        msg.edit_date = datetime(2025, 1, 2, tzinfo=UTC)
+        msg.out = False
+        msg.grouped_id = None
+        msg.media = None
+        msg.sender = None
+        msg.fwd_from = None
+        event.message = msg
+        chat_entity = MagicMock()
+        chat_entity.title = "Test Chat"
+        chat_entity.username = None
+        chat_entity.first_name = None
+        chat_entity.last_name = None
+        event.get_chat = AsyncMock(return_value=chat_entity)
+
+        asyncio.run(handler(event))
+
+        kwargs = listener.db.update_message_text.call_args.kwargs
+        assert kwargs["new_text"] == "first"
+        assert kwargs["text_may_be_truncated"] is True
 
     def test_on_message_edited_handles_none_text(self, listener_with_handlers):
         """Test edit handler treats None text as empty string."""

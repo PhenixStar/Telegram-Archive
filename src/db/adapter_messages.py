@@ -51,6 +51,61 @@ def _has_raw_payload(value: Any) -> bool:
     return bool(value) and value != "{}"
 
 
+# The formatting a read carries in raw_data. A read whose Rich Text Editor tree
+# arrived cut short must not overwrite the archived formatting with the partial
+# tree's.
+_FORMATTING_KEYS = ("entities", "rich_message", "raw_text")
+
+
+def _raw_data_dict(value: Any) -> dict:
+    """A raw_data blob (JSON string or dict) as a dict."""
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except (TypeError, ValueError):
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+    return {}
+
+
+def _without_text_cut_short(row: Message, message_data: dict[str, Any], values: dict[str, Any]) -> dict[str, Any]:
+    """``values`` with ``row``'s text, edit date and formatting, when the read's text is that text cut short.
+
+    A Rich Text Editor tree Telegram delivered cut short (``part=True``) and
+    that could not be completed renders a prefix of the message's text; the
+    writer says so with ``text_may_be_truncated``. When the archived text
+    starts with it, the read keeps the archived text, edit date and
+    formatting, and records no version. Any other text, and a read without the
+    flag, go through the upsert rules as usual.
+    """
+    if not message_data.get("text_may_be_truncated"):
+        return values
+    if not (row.text or "").startswith(values.get("text") or ""):
+        return values
+    archived_raw = getattr(row, "raw_data", None)
+    archived = _raw_data_dict(archived_raw)
+    incoming = _raw_data_dict(values.get("raw_data"))
+    if incoming:
+        raw = dict(incoming)
+        for key in _FORMATTING_KEYS:
+            if key in archived:
+                raw[key] = archived[key]
+            else:
+                raw.pop(key, None)
+        raw_data = json.dumps(raw) if raw else "{}"
+    else:
+        # A read with no extras is no evidence: the archived blob stays as it is.
+        raw_data = archived_raw if isinstance(archived_raw, str) and archived_raw else "{}"
+    return {
+        **values,
+        "text": row.text,
+        "edit_date": row.edit_date,
+        "raw_data": raw_data,
+    }
+
+
 def _message_conflict_update_values(message_data: dict[str, Any], values: dict[str, Any]) -> dict[str, Any]:
     """Build update values for message upserts without undoing soft deletes.
 
@@ -338,7 +393,8 @@ class MessageMixin:
         if snapshot is None:
             logger.debug("Upsert no-op: message row vanished during conflict resolution")
             return
-        if not self._pending_update_values(snapshot, message_data, values):
+        snapshot_values = _without_text_cut_short(snapshot, message_data, values)
+        if not self._pending_update_values(snapshot, message_data, snapshot_values):
             return
 
         existing = await self._load_message_for_update(session, values["chat_id"], values["id"])
@@ -346,6 +402,8 @@ class MessageMixin:
             logger.debug("Upsert no-op: message row vanished during conflict resolution")
             return
 
+        # Against the locked row: another writer may have changed its text since the snapshot.
+        values = _without_text_cut_short(existing, message_data, values)
         update_values = self._pending_update_values(existing, message_data, values)
         if not update_values:
             return
@@ -1009,7 +1067,12 @@ class MessageMixin:
 
     @retry_on_locked()
     async def update_message_text(
-        self, chat_id: int, message_id: int, new_text: str, edit_date: datetime | None
+        self,
+        chat_id: int,
+        message_id: int,
+        new_text: str,
+        edit_date: datetime | None,
+        text_may_be_truncated: bool = False,
     ) -> str:
         """Update a message's text and edit_date.
 
@@ -1017,6 +1080,12 @@ class MessageMixin:
         broadcast edits that actually changed the archive:
         ``"applied"`` | ``"noop"`` (already current / older evidence) |
         ``"not_found"`` (message not archived).
+
+        ``text_may_be_truncated`` says ``new_text`` was rendered from a Rich
+        Text Editor tree Telegram delivered cut short (``part=True``) and that
+        could not be completed. When the archived text starts with it, it is
+        that text cut short: the archive keeps its text and edit date and the
+        edit is a no-op. Any other text is an edit as usual.
         """
         edit_date = _strip_tz(edit_date)
         async with self.db_manager.async_session_factory() as session:
@@ -1024,6 +1093,10 @@ class MessageMixin:
             if message is None:
                 logger.debug("Edit no-op: message not found in archive")
                 return "not_found"
+
+            if text_may_be_truncated and (message.text or "").startswith(new_text or ""):
+                logger.debug("Edit no-op: the text may be truncated (it prefixes the archived text)")
+                return "noop"
 
             if not self._should_apply_edit_text(message, new_text, edit_date):
                 logger.debug("Edit no-op: message already current")
