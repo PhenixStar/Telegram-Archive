@@ -16,7 +16,17 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from ..message_utils import utcnow_naive
 from .adapter import _strip_tz, retry_on_locked
-from .models import Media, MediaVersion, Message, MessageSnapshot, MessageVersion, Reaction, SyncStatus, User
+from .models import (
+    Media,
+    MediaVersion,
+    Message,
+    MessageSnapshot,
+    MessageVersion,
+    Reaction,
+    ReactionHistory,
+    SyncStatus,
+    User,
+)
 
 
 def _is_nonblank_text(value: Any) -> bool:
@@ -1669,7 +1679,12 @@ class MessageMixin:
             )
             # Delete associated media
             await session.execute(delete(Media).where(and_(Media.chat_id == chat_id, Media.message_id == message_id)))
-            # Delete reactions
+            # Delete reactions and their history (SQLite does not enforce the FK)
+            await session.execute(
+                delete(ReactionHistory).where(
+                    and_(ReactionHistory.chat_id == chat_id, ReactionHistory.message_id == message_id)
+                )
+            )
             await session.execute(
                 delete(Reaction).where(and_(Reaction.chat_id == chat_id, Reaction.message_id == message_id))
             )
@@ -1747,7 +1762,12 @@ class MessageMixin:
                 await session.execute(
                     delete(Media).where(and_(Media.chat_id == chat_id, Media.message_id == message_id))
                 )
-                # Delete reactions
+                # Delete reactions and their history (SQLite does not enforce the FK)
+                await session.execute(
+                    delete(ReactionHistory).where(
+                        and_(ReactionHistory.chat_id == chat_id, ReactionHistory.message_id == message_id)
+                    )
+                )
                 await session.execute(
                     delete(Reaction).where(and_(Reaction.chat_id == chat_id, Reaction.message_id == message_id))
                 )

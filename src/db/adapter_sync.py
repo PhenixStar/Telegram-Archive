@@ -25,6 +25,7 @@ from .models import (
     MessageVersion,
     PushSubscription,
     Reaction,
+    ReactionHistory,
     SyncStatus,
     User,
 )
@@ -694,13 +695,21 @@ class SyncMixin:
     # ========== Delete Operations ==========
 
     async def delete_chat_and_related_data(self, chat_id: int, media_base_path: str = None) -> None:
-        """Delete a chat and all related data."""
+        """Delete a chat and all related data.
+
+        Rows first, files second. The chat's media folder is removed only when
+        no media row still uses it, counted after this chat's rows are gone: a
+        legacy row of another id form of the chat can still name a file there.
+        The folder holds links into ``_shared``; those are removed with it,
+        never the shared files themselves.
+        """
         async with self.db_manager.async_session_factory() as session:
             # Delete previous versions
             await session.execute(delete(MessageVersion).where(MessageVersion.chat_id == chat_id))
             # Delete media records
             await session.execute(delete(Media).where(Media.chat_id == chat_id))
-            # Delete reactions
+            # Delete reactions and their history
+            await session.execute(delete(ReactionHistory).where(ReactionHistory.chat_id == chat_id))
             await session.execute(delete(Reaction).where(Reaction.chat_id == chat_id))
             # Delete messages
             await session.execute(delete(Message).where(Message.chat_id == chat_id))
@@ -718,7 +727,22 @@ class SyncMixin:
         # Delete physical files
         if media_base_path and os.path.exists(media_base_path):
             chat_media_dir = os.path.join(media_base_path, str(chat_id))
+            still_used = 0
             if os.path.exists(chat_media_dir):
+                folder_prefixes = {
+                    os.path.join(media_base_path, str(chat_id)) + os.sep,
+                    os.path.join(os.path.abspath(media_base_path), str(chat_id)) + os.sep,
+                    f"{chat_id}/",
+                }
+                try:
+                    still_used = await self.count_media_rows_in_folder(chat_id, folder_prefixes)
+                except Exception as e:
+                    # Unknown means in use: a folder is never removed on doubt.
+                    logger.error(f"Could not count the rows still using the chat's media folder: {type(e).__name__}")
+                    still_used = 1
+                if still_used:
+                    logger.info(f"Kept the chat's media folder: {still_used} media row(s) still use it")
+            if os.path.exists(chat_media_dir) and not still_used:
                 try:
                     shutil.rmtree(chat_media_dir)
                     logger.info(f"Deleted media folder: {chat_media_dir}")
