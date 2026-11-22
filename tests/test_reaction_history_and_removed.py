@@ -182,7 +182,25 @@ class TestSnapshotFlags:
     def test_no_reactions_is_an_empty_full_snapshot(self):
         data = {"reactions": []}
         _flag_reaction_snapshot(SimpleNamespace(reactions=None), data)
-        assert data == {"reactions": [], "_reactions_min": False}
+        assert data == {"reactions": [], "_reactions_min": False, "_reactions_full": True}
+
+    def test_a_whole_snapshot_is_full_and_a_min_one_is_not(self):
+        data = {"reactions": [{"emoji": "👍", "count": 1, "user_ids": []}]}
+        _flag_reaction_snapshot(self._message([object()]), data)
+        assert data["_reactions_full"] is True
+        data = {"reactions": [{"emoji": "👍", "count": 1, "user_ids": []}]}
+        _flag_reaction_snapshot(self._message([object()], min_flag=True), data)
+        assert data["_reactions_full"] is False
+
+    def test_a_failed_extraction_is_never_full(self):
+        data = {"reactions": []}
+        _flag_reaction_snapshot(self._message([object()]), data)
+        assert (data["reactions"], data["_reactions_full"]) == (None, False)
+
+    def test_a_message_without_the_reactions_field_reads_none(self):
+        data = {"reactions": []}
+        _flag_reaction_snapshot(SimpleNamespace(), data)
+        assert (data["reactions"], data["_reactions_full"]) == (None, False)
 
     def test_a_min_payload_is_flagged(self):
         data = {"reactions": [{"emoji": "👍", "count": 1, "user_ids": []}]}
@@ -199,9 +217,40 @@ class TestBackupSweep:
 
     async def test_empty_snapshot_reconciles_only_messages_with_rows(self):
         backup = self._backup({1})
-        await backup._commit_batch([{"id": 1, "reactions": []}, {"id": 2, "reactions": []}], CHAT)
+        batch = [
+            {"id": 1, "reactions": [], "_reactions_full": True},
+            {"id": 2, "reactions": [], "_reactions_full": True},
+        ]
+        await backup._commit_batch(batch, CHAT)
         backup.db.get_message_ids_with_reaction_rows.assert_awaited_once_with(CHAT, [1, 2])
         backup.db.reconcile_reactions.assert_awaited_once_with(1, CHAT, [], mark_removed=True, source="backup")
+
+    async def test_an_empty_snapshot_not_known_to_be_full_is_never_reconciled(self):
+        backup = self._backup({1})
+        await backup._commit_batch([{"id": 1, "reactions": []}, {"id": 2, "reactions": [], "_reactions_full": False}], CHAT)
+        backup.db.reconcile_reactions.assert_not_awaited()
+        backup.db.get_message_ids_with_reaction_rows.assert_not_awaited()
+
+    async def test_a_full_read_with_no_reactions_takes_the_stored_ones_back(self, adapter):
+        """End to end, as upstream: reactions None in a full read is an empty snapshot."""
+        backup = TelegramBackup.__new__(TelegramBackup)
+        backup.db = adapter
+        await adapter.reconcile_reactions(MSG, CHAT, _rows(thumbs=1))
+        data = {"id": MSG, "reactions": []}
+        _flag_reaction_snapshot(SimpleNamespace(reactions=None), data)
+
+        await backup._reconcile_batch_reactions([data], CHAT)
+
+        assert await adapter.get_reactions(MSG, CHAT) == []
+
+    async def test_an_unflagged_empty_snapshot_leaves_stored_reactions_live(self, adapter):
+        backup = TelegramBackup.__new__(TelegramBackup)
+        backup.db = adapter
+        await adapter.reconcile_reactions(MSG, CHAT, _rows(thumbs=1))
+
+        await backup._reconcile_batch_reactions([{"id": MSG, "reactions": []}], CHAT)
+
+        assert {r["emoji"] for r in await adapter.get_reactions(MSG, CHAT)} == {"👍"}
 
     async def test_failed_extraction_is_never_reconciled(self):
         backup = self._backup(set())

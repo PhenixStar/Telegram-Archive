@@ -6,6 +6,7 @@ Handles insert, query, update, delete for messages and related helpers.
 import hashlib
 import json
 import logging
+import os
 import re
 from datetime import datetime
 from typing import Any
@@ -14,7 +15,7 @@ from sqlalchemy import and_, delete, exists, func, insert, literal, or_, select,
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
-from ..message_utils import utcnow_naive
+from ..message_utils import normalize_media_path, utcnow_naive
 from .adapter import _strip_tz, retry_on_locked
 from .models import (
     Media,
@@ -1656,10 +1657,86 @@ class MessageMixin:
 
             return msg
 
+    async def _media_version_files(self, session, chat_id: int, message_ids: list[int]) -> list[tuple]:
+        """``(file_path, file_name, content_hash)`` of the earlier media of these messages that name a file."""
+        if not message_ids:
+            return []
+        rows = await session.execute(
+            select(MediaVersion.file_path, MediaVersion.file_name, MediaVersion.content_hash).where(
+                and_(
+                    MediaVersion.chat_id == chat_id,
+                    MediaVersion.message_id.in_(message_ids),
+                    MediaVersion.file_path.is_not(None),
+                )
+            )
+        )
+        return [tuple(row) for row in rows.all()]
+
+    async def _remove_unreferenced_media_files(self, files: list[tuple], media_base_path: str | None) -> int:
+        """Remove the files of deleted earlier-media rows that no row names any more; how many went.
+
+        Called after the rows are gone (rows first, files second). A file stays
+        when any ``media`` or ``media_versions`` row still names it, in any of
+        the forms a path is stored in (absolute, or relative to the media
+        root), and a ``_shared`` blob also stays while a row names its file name
+        or content hash. A chat-folder link is removed, never the ``_shared``
+        file behind it. On a database error nothing is removed: a file is never
+        removed on doubt. Paths are never logged (they carry the chat folder).
+        """
+        if not files:
+            return 0
+        root = os.path.abspath(media_base_path or os.path.join(os.getenv("BACKUP_PATH", "/data/backups"), "media"))
+        candidates: dict[str, set[str]] = {}
+        blobs: dict[str, tuple[str, str | None]] = {}
+        for stored, file_name, content_hash in files:
+            relative = normalize_media_path(stored, root)
+            if relative:
+                resolved = os.path.join(root, *relative.split("/"))
+            elif os.path.isabs(stored):
+                resolved = stored
+            else:
+                continue
+            forms = candidates.setdefault(resolved, set())
+            forms.update({stored, resolved})
+            if relative:
+                forms.add(relative)
+            if os.path.basename(os.path.dirname(resolved)) == "_shared":
+                blobs[resolved] = (file_name or os.path.basename(resolved), content_hash)
+        try:
+            named = await self.referenced_file_paths({form for forms in candidates.values() for form in forms})
+            shared = await self.count_shared_blob_references(list(blobs.values())) if blobs else {}
+        except Exception as e:
+            logger.warning(f"Could not check which earlier-media files are still in use: {type(e).__name__}")
+            return 0
+        removed = 0
+        for resolved, forms in candidates.items():
+            if forms & named:
+                continue
+            if resolved in blobs and blobs[resolved][0] in shared:
+                continue
+            if not os.path.lexists(resolved) or (os.path.isdir(resolved) and not os.path.islink(resolved)):
+                continue
+            try:
+                os.unlink(resolved)
+                removed += 1
+            except OSError as e:
+                logger.warning(f"Failed to delete an earlier-media file: {type(e).__name__}")
+        if removed:
+            logger.debug(f"Removed {removed} earlier-media file(s) no row names any more")
+        return removed
+
     @retry_on_locked()
-    async def delete_message(self, chat_id: int, message_id: int) -> None:
-        """Delete a specific message and its media."""
+    async def delete_message(self, chat_id: int, message_id: int, media_base_path: str | None = None) -> None:
+        """Delete a specific message and its media.
+
+        Rows first, files second: the files of the earlier media an edit
+        replaced (``media_versions``) are removed after the rows are committed,
+        unless another row still names them (``_remove_unreferenced_media_files``).
+        ``media_base_path`` is the media root; by default ``$BACKUP_PATH/media``,
+        as ``Config.media_path`` builds it.
+        """
         async with self.db_manager.async_session_factory() as session:
+            version_files = await self._media_version_files(session, chat_id, [message_id])
             # Delete previous versions
             await session.execute(
                 delete(MessageVersion).where(
@@ -1692,6 +1769,7 @@ class MessageMixin:
             await session.execute(delete(Message).where(and_(Message.chat_id == chat_id, Message.id == message_id)))
             await session.commit()
             logger.debug(f"Deleted message {message_id} from chat {chat_id}")
+        await self._remove_unreferenced_media_files(version_files, media_base_path)
 
     @retry_on_locked()
     async def delete_chat_edit_history(self, chat_id: int) -> None:
@@ -1724,19 +1802,22 @@ class MessageMixin:
             else:
                 logger.debug(f"Soft-delete no-op: message {message_id} not in archive")
 
-    async def delete_message_by_id_any_chat(self, message_id: int) -> bool:
+    async def delete_message_by_id_any_chat(self, message_id: int, media_base_path: str | None = None) -> bool:
         """
         Delete a message by ID when chat is unknown.
 
         This is used by the real-time listener when Telegram sends deletion
         events without specifying the chat (can happen in some edge cases).
+        Rows first, files second, as ``delete_message``.
 
         Args:
             message_id: The message ID to delete
+            media_base_path: The media root (default ``$BACKUP_PATH/media``)
 
         Returns:
             True if a message was deleted, False otherwise
         """
+        version_files: list[tuple] = []
         async with self.db_manager.async_session_factory() as session:
             # First, find which chat(s) have this message
             result = await session.execute(select(Message.chat_id).where(Message.id == message_id))
@@ -1747,6 +1828,7 @@ class MessageMixin:
 
             # Delete from all matching chats (usually just one)
             for chat_id in chat_ids:
+                version_files.extend(await self._media_version_files(session, chat_id, [message_id]))
                 # Delete the earlier media an edit replaced, and the later poll and preview states
                 await session.execute(
                     delete(MediaVersion).where(
@@ -1776,7 +1858,8 @@ class MessageMixin:
 
             await session.commit()
             logger.debug(f"Deleted message {message_id} from {len(chat_ids)} chat(s)")
-            return True
+        await self._remove_unreferenced_media_files(version_files, media_base_path)
+        return True
 
     @retry_on_locked()
     async def update_message_text(

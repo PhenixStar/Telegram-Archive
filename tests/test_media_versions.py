@@ -171,6 +171,93 @@ async def test_a_late_download_of_the_old_file_never_lands_in_the_new_row(adapte
     assert (kept.downloaded, kept.file_name) == (1, f"{OLD_FILE}.jpg")
 
 
+def _download(file_id=NEW_FILE, **extra):
+    return {
+        "id": f"{CHAT}_1_photo",
+        "message_id": 1,
+        "chat_id": CHAT,
+        "type": "photo",
+        "file_name": f"{file_id}.jpg",
+        "file_path": f"/media/{CHAT}/{file_id}.jpg",
+        "downloaded": True,
+        "telegram_file_id": file_id,
+        **extra,
+    }
+
+
+async def test_a_refused_replacement_of_a_recorded_file_is_superseded(adapter):
+    """A hidden edit after a missed replacement: the caller is told not to download."""
+    await _seed(adapter, telegram_file_id=OLD_FILE)
+
+    outcome = await adapter.reconcile_replaced_media(
+        CHAT, 1, "photo", NEW_FILE, source="backup", edit_date=EDITED, edit_hide=1
+    )
+
+    assert outcome == "superseded"
+    assert await _rows(adapter, MediaVersion) == []
+    [current] = await _rows(adapter, Media)
+    assert current.telegram_file_id == OLD_FILE
+
+
+async def test_a_file_id_guessed_from_a_name_never_makes_media_superseded(adapter):
+    await _seed(adapter)  # the id is only in the old file name
+    outcome = await adapter.reconcile_replaced_media(
+        CHAT, 1, "photo", NEW_FILE, source="backup", edit_date=EDITED, edit_hide=1
+    )
+    assert outcome is None
+
+
+async def test_reconcile_reports_a_replacement(adapter):
+    await _seed(adapter, telegram_file_id=OLD_FILE)
+    outcome = await adapter.reconcile_replaced_media(
+        CHAT, 1, "photo", NEW_FILE, source="backup", edit_date=EDITED, edit_hide=0
+    )
+    assert outcome == "replaced"
+
+
+async def test_the_current_file_is_never_recorded_as_an_earlier_version(adapter):
+    """The row records a stale file and no version of the downloaded one exists: nothing is kept."""
+    await _seed(adapter, telegram_file_id=OLD_FILE)
+
+    written = await adapter.insert_media(_download(version_source="backup", version_date=EDITED))
+
+    assert written is None
+    assert await _rows(adapter, MediaVersion) == []
+    [current] = await _rows(adapter, Media)
+    assert (current.telegram_file_id, current.file_name) == (OLD_FILE, f"{OLD_FILE}.jpg")
+
+
+async def test_a_download_under_another_id_is_refused_when_the_message_records_another_file(adapter):
+    await _seed(adapter, telegram_file_id=OLD_FILE)
+
+    written = await adapter.insert_media(_download(id=f"{CHAT}_1_video", type="video"))
+
+    assert written is None
+    assert await _rows(adapter, MediaVersion) == []
+    assert [row.id for row in await _rows(adapter, Media)] == [f"{CHAT}_1_photo"]
+
+
+async def test_a_guessed_file_id_never_keeps_a_download_out(adapter):
+    """A legacy row with the id only in its file name takes the download (it would wait for good)."""
+    await _seed(adapter)
+
+    assert await adapter.insert_media(_download()) == f"{CHAT}_1_photo"
+    [current] = await _rows(adapter, Media)
+    assert (current.telegram_file_id, current.file_name) == (NEW_FILE, f"{NEW_FILE}.jpg")
+    assert await _rows(adapter, MediaVersion) == []
+
+
+async def test_a_version_that_has_its_file_keeps_it(adapter):
+    await _seed(adapter, telegram_file_id=OLD_FILE)
+    await _replace(adapter)
+
+    written = await adapter.insert_media(_download(OLD_FILE, file_path="/elsewhere/old.jpg"))
+
+    assert written is None
+    [kept] = await _rows(adapter, MediaVersion)
+    assert kept.file_path == f"/media/{CHAT}/{OLD_FILE}.jpg"
+
+
 async def test_writer_without_a_file_id_keeps_the_stored_one(adapter):
     await _seed(adapter, telegram_file_id=OLD_FILE)
     await adapter.insert_media({"id": f"{CHAT}_1_photo", "message_id": 1, "chat_id": CHAT, "type": "photo"})

@@ -16,6 +16,10 @@ from .models import Media, MediaVersion, Message, Reaction, ReactionHistory, Use
 
 logger = logging.getLogger(__name__)
 
+# ``reconcile_replaced_media`` outcomes.
+MEDIA_REPLACED = "replaced"
+MEDIA_SUPERSEDED = "superseded"
+
 
 class MediaMixin:
     """Mixin providing media and reaction operations.
@@ -79,15 +83,15 @@ class MediaMixin:
         The caller read the message before an edit may have replaced its media
         (``keep_replaced_media``): the row under that id then holds the new
         file's identity, and the file this write brings belongs to the earlier
-        media. So the file decides:
+        media. So the file decides, by the ids rows record
+        (``telegram_file_id``); an id read from an old file name is a guess and
+        never keeps a download out, or the row would wait for its file for good:
 
-        - the row under the id holds this file, or an unknown one: write;
-        - the row holds another file: nothing is written to it, and a
-          downloaded file is kept as an earlier media of the message
-          (``_keep_late_download``), so a file the archive read is never
-          forgotten;
-        - no row under the id, but the message's current media holds another
-          known file: the same, it is kept as an earlier media;
+        - the row under the id records this file, or none: write;
+        - the row records another file: nothing is written to it
+          (``_keep_late_download``);
+        - no row under the id, but the message's current media records another
+          file: the same;
         - otherwise (no media yet, or the same file under another type's id): write.
         """
         file_id = str(media_data["telegram_file_id"])
@@ -99,25 +103,22 @@ class MediaMixin:
             # after it cannot interleave with a replacement.
             message = await self._load_message_for_update(session, chat_id, message_id)
         row = (
-            await session.execute(
-                select(Media.telegram_file_id, Media.file_name).where(Media.id == media_data["id"])
-            )
+            await session.execute(select(Media.telegram_file_id).where(Media.id == media_data["id"]))
         ).first()
         if row is not None:
-            stored = stored_media_file_id(row.telegram_file_id, row.file_name)
-            if stored is None or stored == file_id:
+            if row.telegram_file_id is None or str(row.telegram_file_id) == file_id:
                 return True
         else:
             if message is None:
                 return True
             current = (
                 await session.execute(
-                    select(Media.telegram_file_id, Media.file_name).where(
+                    select(Media.telegram_file_id).where(
                         and_(Media.chat_id == chat_id, Media.message_id == message_id)
                     )
                 )
             ).all()
-            known = {stored_media_file_id(r.telegram_file_id, r.file_name) for r in current} - {None}
+            known = {str(r.telegram_file_id) for r in current if r.telegram_file_id is not None}
             if not known or file_id in known:
                 return True
         logger.debug("Media changed while it was downloading; the current media is left as it is")
@@ -125,15 +126,18 @@ class MediaMixin:
         return False
 
     async def _keep_late_download(self, session, media_data: dict[str, Any], message: Message | None) -> None:
-        """Keep a downloaded file as an earlier media when the message's current media is another file.
+        """Give a downloaded file to the earlier media of the message that is waiting for it.
 
-        A version of this file with no file of its own (kept while its download
-        was still running) is filled; otherwise a new version is added, dated
-        by ``version_date`` (when that media was current, as the read saw it) or
-        the message's send time, and named by ``version_source``. A write that
-        downloaded nothing keeps nothing.
+        Only a ``media_versions`` row of this very file that has no file yet
+        (kept by ``keep_replaced_media`` while its download was still running)
+        takes it. No new version is ever added here: when the archive holds
+        another file for the message and no earlier media of this file, the
+        read may be newer than the archive (an edit that replaced the media was
+        missed), and the file Telegram serves now must never be recorded as an
+        earlier version. Such a file is refused and nothing is kept; a version
+        that already has its file keeps it.
         """
-        if not media_data.get("downloaded") or message is None:
+        if message is None:
             return
         file_id = str(media_data["telegram_file_id"])
         versions = (
@@ -153,36 +157,11 @@ class MediaMixin:
             .scalars()
             .all()
         )
-        if any(version.downloaded for version in versions):
+        if not versions:
+            logger.debug("Media write refused: the archive holds another file for this message, nothing kept")
             return
-        if versions:
+        if media_data.get("downloaded") and not any(version.downloaded for version in versions):
             await self._fill_media_version_file(session, versions[0].id, media_data)
-            return
-        now = utcnow_naive()
-        await session.execute(
-            insert(MediaVersion).values(
-                chat_id=message.chat_id,
-                message_id=message.id,
-                media_id=media_data["id"],
-                type=media_data.get("type"),
-                telegram_file_id=file_id,
-                file_path=media_data.get("file_path"),
-                file_name=media_data.get("file_name"),
-                file_size=media_data.get("file_size"),
-                mime_type=media_data.get("mime_type"),
-                width=media_data.get("width"),
-                height=media_data.get("height"),
-                duration=media_data.get("duration"),
-                content_hash=media_data.get("content_hash"),
-                downloaded=1,
-                download_date=media_data.get("download_date"),
-                first_seen=now,
-                date=_strip_tz(media_data.get("version_date")) or _strip_tz(message.date),
-                captured_at=now,
-                source=media_data.get("version_source"),
-            )
-        )
-        logger.debug("Kept a late download as an earlier media")
 
     @staticmethod
     async def _fill_media_version_file(session, version_id: int, media_data: dict[str, Any]) -> None:
@@ -260,7 +239,6 @@ class MediaMixin:
             return None
         return row
 
-    @retry_on_locked()
     async def keep_replaced_media(
         self,
         chat_id: int,
@@ -273,6 +251,40 @@ class MediaMixin:
         edit_hide: int | bool | None,
     ) -> bool:
         """Keep the message's media as an earlier version when an edit replaced the file; True when it did.
+
+        ``reconcile_replaced_media`` without the superseded answer.
+        """
+        outcome = await self.reconcile_replaced_media(
+            chat_id,
+            message_id,
+            media_type,
+            telegram_file_id,
+            source=source,
+            edit_date=edit_date,
+            edit_hide=edit_hide,
+        )
+        return outcome == MEDIA_REPLACED
+
+    @retry_on_locked()
+    async def reconcile_replaced_media(
+        self,
+        chat_id: int,
+        message_id: int,
+        media_type: str | None,
+        telegram_file_id: str | None,
+        *,
+        source: str | None,
+        edit_date: datetime | None,
+        edit_hide: int | bool | None,
+    ) -> str | None:
+        """Keep the message's media as an earlier version when an edit replaced the file.
+
+        Returns ``MEDIA_REPLACED`` when it did; ``MEDIA_SUPERSEDED`` when the
+        current media row records another file (``telegram_file_id``, not a
+        guess from a file name) and the read shows no edit that can have
+        replaced it, so the caller must not download this read's file for the
+        message (it would be written nowhere and must not become an earlier
+        version); None otherwise.
 
         ``telegram_file_id`` is the id of the photo or document the message
         carries now (``media_file_id``). When the current media row holds a
@@ -295,23 +307,25 @@ class MediaMixin:
         media row for them.
         """
         if telegram_file_id is None:
-            return False
+            return None
         file_id = str(telegram_file_id)
         # Lock-free first look: a re-read of unchanged media pays no write lock.
         async with self.db_manager.async_session_factory() as session:
             if await self._replacement_candidate(session, chat_id, message_id, media_type, file_id) is None:
-                return False
+                return None
 
         async with self.db_manager.async_session_factory() as session:
             message = await self._load_message_for_update(session, chat_id, message_id)
             if message is None:
-                return False
+                return None
             row = await self._replacement_candidate(session, chat_id, message_id, media_type, file_id)
             if row is None:
-                return False
+                return None
             if not self._shows_replacing_edit(message, edit_date, edit_hide):
                 logger.debug("Media replacement refused: the read shows no edit that replaced it")
-                return False
+                if row.telegram_file_id is not None and str(row.telegram_file_id) != file_id:
+                    return MEDIA_SUPERSEDED
+                return None
 
             date = self._message_version_date(message)
             await self._record_superseded_version(session, message, source)
@@ -370,7 +384,7 @@ class MediaMixin:
             )
             await session.commit()
             logger.debug("Kept replaced media as a version")
-            return True
+            return MEDIA_REPLACED
 
     async def reconcile_media_skip_reasons(self, max_size_bytes: int, filters_active: bool) -> dict[str, int]:
         """Re-derive size and filter skip reasons from the current settings.
@@ -579,11 +593,12 @@ class MediaMixin:
             return [value for (value,) in (await session.execute(stmt)).all()]
 
     async def count_shared_blob_references(self, blobs: Collection[tuple[str, str | None]]) -> dict[str, int]:
-        """How many media rows still refer to each ``_shared`` blob, keyed by file name.
+        """How many media and earlier-media rows still refer to each ``_shared`` blob, keyed by file name.
 
-        ``blobs`` pairs a file name with its content hash (or None). A row
-        refers to a blob when it names the same file (``file_name``) or holds
-        the same bytes (``content_hash``). Both count because neither is
+        ``blobs`` pairs a file name with its content hash (or None). A row of
+        ``media`` or ``media_versions`` (the media an edit replaced keeps its
+        file) refers to a blob when it names the same file (``file_name``) or
+        holds the same bytes (``content_hash``). Both count because neither is
         complete alone: rows written before content hashing carry no hash, and
         a blob reused for a duplicate under another name is named by its hash
         only. A blob with any reference must stay. Unreferenced names are left out.
@@ -594,24 +609,30 @@ class MediaMixin:
             return counts
         async with self.db_manager.async_session_factory() as session:
             for name, content_hash in wanted.items():
-                match = Media.file_name == name
-                if content_hash:
-                    match = or_(match, Media.content_hash == content_hash)
-                total = (await session.execute(select(func.count()).select_from(Media).where(match))).scalar_one()
+                total = 0
+                for model in (Media, MediaVersion):
+                    match = model.file_name == name
+                    if content_hash:
+                        match = or_(match, model.content_hash == content_hash)
+                    total += (
+                        await session.execute(select(func.count()).select_from(model).where(match))
+                    ).scalar_one()
                 if total:
                     counts[name] = total
         return counts
 
     async def referenced_file_paths(self, values: Collection[str]) -> set[str]:
-        """The subset of ``values`` that some media row names as its ``file_path``."""
+        """The subset of ``values`` that some ``media`` or ``media_versions`` row names as its ``file_path``."""
         wanted = [value for value in dict.fromkeys(values) if value]
         found: set[str] = set()
         if not wanted:
             return found
         async with self.db_manager.async_session_factory() as session:
             for start in range(0, len(wanted), 500):
-                stmt = select(Media.file_path).where(Media.file_path.in_(wanted[start : start + 500])).distinct()
-                found.update(value for (value,) in (await session.execute(stmt)).all())
+                chunk = wanted[start : start + 500]
+                for model in (Media, MediaVersion):
+                    stmt = select(model.file_path).where(model.file_path.in_(chunk)).distinct()
+                    found.update(value for (value,) in (await session.execute(stmt)).all())
         return found
 
     async def count_media_rows_in_folder(self, chat_id: int, folder_prefixes: Collection[str]) -> int:
