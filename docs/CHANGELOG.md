@@ -4,9 +4,24 @@ All notable changes to this project are documented here.
 
 For upgrade instructions, see [Upgrading](#upgrading) at the bottom.
 
-## [Unreleased] - listener, deletion sync and status
+## [7.19.0] - 2026-11-23
+
+First wave of the full upstream port (v9.3.1-v9.8.0, owner 2026-11-23).
 
 ### Added
+- **Chat info from the chat name** (upstream #541): the name, photo and status in
+  every chat header open the profile panel.
+- **Deleted messages fold into a pill** (upstream #510): "Deleted photo · 10:38 ·
+  Show" with the time the archive noticed the deletion; a deleted-only list opens
+  from the profile panel (`deleted_only=true` on the messages API), and
+  `get_chat_stats` returns `deleted_messages`.
+- **QR-code login** (upstream #591): `python -m src auth --qr`, or type `qr` at the
+  code prompt, when Telegram never delivers the code. A scan by another account
+  than `TELEGRAM_PHONE` is logged out and refused. New dependency `qrcode`.
+- **MTProxy** (upstream #542): `TELEGRAM_PROXY_TYPE=mtproxy` with
+  `TELEGRAM_PROXY_SECRET` (32 hex, optional `dd` prefix; FakeTLS `ee` refused).
+- **The image archives by default** (upstream #585): `CMD` runs `schedule`; our
+  compose files already pass it.
 - **`SYNC_DELETIONS_EDITS_DAYS`** (upstream #610): limits the `SYNC_DELETIONS_EDITS`
   sweep to messages posted in the last N days, newest first. `0`, the default,
   keeps the full sweep. Edits and deletions of older posts wait for a run with `0`.
@@ -29,6 +44,13 @@ For upgrade instructions, see [Upgrading](#upgrading) at the bottom.
   it, and restored channels start their difference at once instead of after
   15 minutes. Any error falls back to live updates. The too-long warning names
   no chat (upstream's `LOG_CHAT_TITLES` naming is not ported).
+
+- **A shared media file is never lost** (upstream #528, file half): a chat link
+  whose `_shared` file is gone gets the bytes back under the name it holds (from
+  another copy or a fresh download) instead of being skipped; shared blobs are
+  only linked or copied, never moved; the shared-media migration relinks renamed
+  links first and rolls back a failed relink. The database half (reference
+  counts in cleanup and media verification) follows in a later wave.
 
 All of the listener changes are inert with `ENABLE_LISTENER=false`; the
 viewer image ships without the listener.
