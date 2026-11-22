@@ -144,7 +144,7 @@ class TestMigration028:
     def test_chain(self):
         m = _load_migration()
         assert m.revision == "028"
-        assert m.down_revision == "026"
+        assert m.down_revision == "027"
 
     def test_creates_the_table_idempotently_and_downgrades(self):
         m = _load_migration()
