@@ -50,7 +50,15 @@ from .folder_utils import (
 )
 from .media_errors import is_media_location_error
 from .media_integrity import ShortDownloadError, check_complete_download, declared_document_size, visible_media_root
-from .message_utils import utcnow_naive
+from .message_utils import (
+    extract_media_poll,
+    extract_webpage_preview,
+    media_file_id,
+    media_read_date,
+    message_edit_hide,
+    message_formatting,
+    utcnow_naive,
+)
 from .parallel_download import ParallelDownloader
 from .rich_message import effective_message_text, rich_message_of
 from .telegram_stall_guard import (
@@ -103,6 +111,10 @@ def _get_float_env(name: str, default: float) -> float:
 # Backoff bounds for the transient media-refresh retry loop (issue #203).
 BACKOFF_MIN_SECONDS = _get_float_env("BACKOFF_MIN_SECONDS", 2.0)
 BACKOFF_MAX_SECONDS = _get_float_env("BACKOFF_MAX_SECONDS", 300.0)
+# backfill-details: ids per get_messages call (Telegram's own cap) and the
+# pause between two calls, so a long run stays well under the flood limits.
+DETAILS_BACKFILL_BATCH = 100
+DETAILS_BACKFILL_PAUSE_SECONDS = 1.0
 # Bounded re-fetch+retry for transient media errors (expired reference / location
 # unavailable). After this many download attempts the item is left for the next
 # scheduled backup run instead of being retried indefinitely.
@@ -1312,19 +1324,31 @@ class TelegramBackup(BackupMediaMixin, BackupExtractionMixin):
 
                     backup_path = None
                     try:
+                        # An edit replaced this message's media since the record
+                        # was written: the record is kept as a media version with
+                        # the file it names, and the new media is downloaded into
+                        # the row by _process_media below. Its file is not the
+                        # one to replace, so it is not moved aside.
+                        replaced = await self._keep_replaced_media(msg, chat_id, "backup")
+                        if replaced:
+                            # The edit that replaced it moves edit_date, as the
+                            # sync and the listener move it.
+                            await self._apply_edit(msg, chat_id, "backup", media_changed=True)
                         # Move the suspect file aside rather than deleting it: the
                         # re-download can still fail, and a partially readable file
                         # is better than none. It is removed once a replacement is
                         # safely on disk.
                         file_path = record.get("file_path")
-                        if file_path and os.path.exists(file_path):
+                        if not replaced and file_path and os.path.exists(file_path):
                             backup_path = f"{file_path}.verify-bak"
                             os.replace(file_path, backup_path)
 
                         # Re-download using existing method
                         result = await self._process_media(msg, chat_id)
                         if result and result.get("downloaded"):
-                            # Insert media record (message already exists for re-downloads)
+                            # Insert media record (message already exists for re-downloads).
+                            # The file id keeps an old version's file out of the current row.
+                            self._name_media_file(result, msg)
                             await self.db.insert_media(result)
                             redownloaded += 1
                             logger.debug(f"Re-downloaded media for message {msg_id}")
@@ -1421,6 +1445,9 @@ class TelegramBackup(BackupMediaMixin, BackupExtractionMixin):
         logger.info(f"Deleting {len(excluded_chat_ids)} explicitly excluded chats from database...")
         for chat_id in excluded_chat_ids:
             try:
+                # The chat's earlier media and later poll/preview states hang off
+                # its messages and are not cascaded on SQLite.
+                await self.db.delete_chat_edit_history(chat_id)
                 await self.db.delete_chat_and_related_data(chat_id, self.config.media_path)
             except Exception as e:
                 logger.error(f"Error deleting chat {chat_id}: {e}", exc_info=True)
@@ -1873,6 +1900,9 @@ class TelegramBackup(BackupMediaMixin, BackupExtractionMixin):
             return
 
         local_ids = list(local_messages.keys())
+        # Edited rows archived before the edit_hide flag was kept: the flag is
+        # filled below from the message fetched anyway, when the date matches.
+        unflagged_ids = await self.db.get_unflagged_edit_ids(chat_id)
         total_checked = 0
         total_deleted = 0
         total_updated = 0
@@ -1930,23 +1960,27 @@ class TelegramBackup(BackupMediaMixin, BackupExtractionMixin):
                         remote_edit_date = remote_edit_date.replace(tzinfo=None)
                     local_edit_date = local_messages[msg_id]
 
-                    if remote_edit_date and remote_edit_date != local_edit_date:
-                        # A Rich Text Editor tree that arrived cut short is
-                        # completed first; when that fails the edit says its
-                        # text may be truncated, so a text that is a prefix of
-                        # the archived one replaces nothing.
-                        whole = await complete_rich_message(self.client, remote_msg)
+                    if remote_edit_date and remote_edit_date == local_edit_date and msg_id in unflagged_ids:
+                        # Same edit, archived before the flag was kept: fill the
+                        # flag only. Text, edit_date and versions stay as they are.
+                        await self.db.fill_edit_hide(chat_id, msg_id, remote_edit_date, message_edit_hide(remote_msg))
+                    elif remote_edit_date and remote_edit_date != local_edit_date:
+                        # An edit may have replaced the photo or file: the old
+                        # media is kept as a version before the text moves, so
+                        # both carry the date the old state began.
+                        media_replaced = await self._keep_replaced_media(remote_msg, chat_id, "sync")
                         # Update text and edit_date; count only edits the archive
                         # actually accepted (the adapter re-checks under lock).
-                        outcome = await self.db.update_message_text(
-                            chat_id,
-                            msg_id,
-                            effective_message_text(remote_msg),
-                            remote_msg.edit_date,
-                            text_may_be_truncated=not whole,
-                        )
+                        outcome = await self._apply_edit(remote_msg, chat_id, "sync", media_changed=media_replaced)
                         if outcome == "applied":
                             total_updated += 1
+                        if media_replaced:
+                            await self._download_replaced_media(remote_msg, chat_id)
+
+                    # A poll's votes or closing, or a changed link preview, moves no
+                    # edit_date: the message is in hand, so its state is compared
+                    # with the newest kept on every pass.
+                    await self._keep_snapshots(remote_msg, chat_id, "sync")
 
             except Exception as e:
                 logger.error(f"Error syncing batch for chat {chat_id}: {e}")
@@ -1957,6 +1991,214 @@ class TelegramBackup(BackupMediaMixin, BackupExtractionMixin):
 
         if total_deleted > 0 or total_updated > 0:
             logger.info(f"  → Sync result: {total_deleted} deleted, {total_updated} updated")
+
+    async def _keep_replaced_media(self, message: Message, chat_id: int, source: str) -> bool:
+        """True when an edit replaced this message's photo or file since it was archived.
+
+        Asks ``keep_replaced_media`` with the file id the message carries now.
+        When the archived row holds another file, the row is kept as a media
+        version and comes back empty, ready for the new file. This only records
+        the replacement; ``_download_replaced_media`` fetches the new file.
+        """
+        media = getattr(message, "media", None)
+        if not media:
+            return False
+        media_type = self._get_media_type(media)
+        telegram_file_id = media_file_id(media)
+        if not media_type or telegram_file_id is None:
+            return False
+        replaced = await self.db.keep_replaced_media(
+            chat_id,
+            message.id,
+            media_type,
+            telegram_file_id,
+            source=source,
+            edit_date=getattr(message, "edit_date", None),
+            edit_hide=message_edit_hide(message),
+        )
+        return replaced is True
+
+    async def _apply_edit(self, message: Message, chat_id: int, source: str, *, media_changed: bool) -> str:
+        """Apply a read's text, formatting and edit date to the archived message; the outcome.
+
+        ``media_changed`` says this read's edit replaced the photo or file
+        (``_keep_replaced_media``): it moves ``edit_date`` even when the caption
+        stayed the same, as the listener does. A Rich Text Editor tree that
+        arrived cut short is completed first; when that fails the edit says its
+        text may be truncated, so a text that is a prefix of the archived one
+        replaces nothing.
+        """
+        whole = await complete_rich_message(self.client, message)
+        return await self.db.update_message_text(
+            chat_id,
+            message.id,
+            effective_message_text(message),
+            message.edit_date,
+            text_may_be_truncated=not whole,
+            edit_hide=message_edit_hide(message),
+            formatting=message_formatting(message),
+            source=source,
+            media_changed=media_changed,
+        )
+
+    @staticmethod
+    def _name_media_file(media_data: dict, message: Message, source: str = "backup") -> None:
+        """Add the file's identity, and the date and path to keep it under, to a media row about to be written."""
+        media_data.setdefault("telegram_file_id", media_file_id(getattr(message, "media", None)))
+        media_data.setdefault("version_date", media_read_date(message))
+        media_data.setdefault("version_source", source)
+
+    async def _download_replaced_media(self, message: Message, chat_id: int) -> None:
+        """Fetch the media an edit put in place of the kept one.
+
+        The same rules as any download: nothing for a chat in
+        SKIP_MEDIA_CHAT_IDS (the row keeps the new file's identity and no file),
+        and _process_media applies MAX_MEDIA_SIZE_MB and DOWNLOAD_MEDIA_TYPES.
+        """
+        if not self.config.should_download_media_for_chat(chat_id):
+            return
+        result = await self._process_media(message, chat_id)
+        if result:
+            self._name_media_file(result, message, "sync")
+            await self.db.insert_media(result)
+
+    async def _keep_snapshots(self, message: Message, chat_id: int, source: str) -> None:
+        """Keep the poll or link-preview state a read shows when it differs from the newest kept.
+
+        ``raw_data`` keeps the first capture; ``record_message_snapshots`` adds
+        a ``message_snapshots`` row for a later state and nothing when it
+        matches. Live locations are not followed.
+        """
+        observed = {}
+        poll = extract_media_poll(getattr(message, "media", None))
+        if poll is not None:
+            observed["poll"] = poll
+        preview = extract_webpage_preview(message)
+        if preview is not None:
+            observed["preview"] = preview
+        if observed:
+            await self.db.record_message_snapshots(chat_id, message.id, observed, source=source)
+
+    async def backfill_details(self, chat_id: int | None = None, apply: bool = False) -> dict:
+        """Re-read from Telegram the edit flag older releases did not keep.
+
+        Messages archived before migration 021 have an ``edit_date`` and no
+        ``edit_hide``, so a reaction Telegram hid shows as an edit (a pencil
+        with no history). This asks Telegram for those messages again, in
+        batches of ``DETAILS_BACKFILL_BATCH`` with a pause between calls, and
+        fills the flag through ``fill_edit_hide``, the write the sync uses, only
+        when Telegram returns the ``edit_date`` the archive holds. Text, dates,
+        versions and every other stored field stay as they are. A later edit
+        time is counted (``date_changed``) and left for the sync, which records
+        it as an edit. A message with a kept version keeps its pencil and is
+        not listed.
+
+        Explicit only: never run by a backup, the scheduler or a migration.
+        Without ``apply`` it reads and counts but writes nothing. The rows still
+        missing a flag are the work list, so an interrupted run resumes by
+        running again and a second run fills nothing new. A FloodWait that
+        ``call_with_flood_retry`` could not sleep out stops the run
+        (``flood_wait_seconds``) rather than send more requests Telegram will
+        refuse. Counts only are logged, never ids.
+        """
+        chats = [chat_id] if chat_id is not None else sorted(await self.db.get_chats_with_messages())
+        summary = _empty_details_backfill_summary()
+        edits = summary["edits"]
+        prefix = "" if apply else "[DRY RUN] "
+        logger.info(f"{prefix}Backfilling edit flags across {len(chats)} chat(s)...")
+        first_call = True
+        for chat in chats:
+            if summary["flood_wait_seconds"]:
+                break
+            # {message_id: the edit_date the archive holds}
+            unflagged = dict(await self.db.get_edit_hide_backfill_rows(chat))
+            if not unflagged:
+                continue
+            summary["chats_scanned"] += 1
+            ids = sorted(unflagged)
+            try:
+                entity = await call_with_flood_retry(self.client.get_entity, chat)
+            except (FloodWaitError, FloodPremiumWaitError) as e:
+                summary["flood_wait_seconds"] = e.seconds
+                break
+            except (
+                ChannelPrivateError,
+                ChatForbiddenError,
+                ChatIdInvalidError,
+                PeerIdInvalidError,
+                UserBannedInChannelError,
+            ) as e:
+                summary["chats_unavailable"] += 1
+                edits["not_served"] += len(ids)
+                logger.warning(f"A chat is no longer served by Telegram ({type(e).__name__}); skipped")
+                continue
+            except Exception as e:
+                summary["errors"] += 1
+                logger.warning(f"Could not reach a chat ({type(e).__name__}); its rows stay for the next run")
+                continue
+            for start in range(0, len(ids), DETAILS_BACKFILL_BATCH):
+                batch = ids[start : start + DETAILS_BACKFILL_BATCH]
+                if not first_call:
+                    await asyncio.sleep(DETAILS_BACKFILL_PAUSE_SECONDS)
+                first_call = False
+                try:
+                    messages = await call_with_flood_retry(self.client.get_messages, entity, ids=batch)
+                except (FloodWaitError, FloodPremiumWaitError) as e:
+                    summary["flood_wait_seconds"] = e.seconds
+                    break
+                except Exception as e:
+                    # The rows stay on the work list for the next run.
+                    summary["errors"] += 1
+                    logger.warning(f"Could not read a batch of messages ({type(e).__name__})")
+                    continue
+                # Matched by id, never by position.
+                by_id = {getattr(m, "id", None): m for m in messages or [] if m is not None}
+                for message_id in batch:
+                    await self._backfill_edit_hide(
+                        chat, message_id, unflagged[message_id], by_id.get(message_id), apply, edits
+                    )
+        if summary["flood_wait_seconds"]:
+            logger.warning(
+                f"{prefix}Details backfill stopped after a FloodWait of {summary['flood_wait_seconds']}s; "
+                "run again later"
+            )
+        logger.info(
+            f"{prefix}Details backfill done: edit flags {edits['hidden']} hidden, {edits['shown']} shown, "
+            f"{edits['date_changed']} with a later edit time, {edits['already_filled']} filled meanwhile, "
+            f"{edits['not_served']} not served; {summary['chats_unavailable']} chat(s) unavailable, "
+            f"{summary['errors']} error(s)"
+        )
+        return summary
+
+    async def _backfill_edit_hide(
+        self,
+        chat: int,
+        message_id: int,
+        stored_edit_date: datetime,
+        message: object | None,
+        apply: bool,
+        edits: dict,
+    ) -> None:
+        """Fill the unknown edit flag of one listed row from Telegram's read, and count it.
+
+        Only for the edit_date the archive holds: a later one is a new edit the
+        sync records, and its flag belongs to that edit.
+        """
+        if message is None:
+            edits["not_served"] += 1
+            return
+        remote_edit_date = getattr(message, "edit_date", None)
+        if remote_edit_date is not None and remote_edit_date.tzinfo is not None:
+            remote_edit_date = remote_edit_date.replace(tzinfo=None)
+        if remote_edit_date != stored_edit_date:
+            edits["date_changed"] += 1
+            return
+        edit_hide = message_edit_hide(message)
+        if apply and not await self.db.fill_edit_hide(chat, message_id, remote_edit_date, edit_hide):
+            # Another writer filled the flag or moved the edit since the list was read.
+            edits["already_filled"] += 1
+            return
+        edits["hidden" if edit_hide else "shown"] += 1
 
     async def _sync_pinned_messages(self, chat_id: int, entity) -> None:
         """
@@ -2493,6 +2735,32 @@ async def run_fill_gaps(
     try:
         await backup.connect()
         return await backup._fill_gaps(chat_id=chat_id, force=force)
+    finally:
+        await backup.disconnect()
+        await backup.db.close()
+
+
+def _empty_details_backfill_summary() -> dict:
+    return {
+        "edits": {"hidden": 0, "shown": 0, "date_changed": 0, "already_filled": 0, "not_served": 0},
+        "chats_scanned": 0,
+        "chats_unavailable": 0,
+        "errors": 0,
+        "flood_wait_seconds": 0,
+    }
+
+
+async def run_backfill_details(
+    config: Config,
+    chat_id: int | None = None,
+    apply: bool = False,
+    client: TelegramClient | None = None,
+) -> dict:
+    """Run the explicit edit-flag backfill (``backfill-details``): connect, backfill, tear down."""
+    backup = await TelegramBackup.create(config, client=client)
+    try:
+        await backup.connect()
+        return await backup.backfill_details(chat_id=chat_id, apply=apply)
     finally:
         await backup.disconnect()
         await backup.db.close()

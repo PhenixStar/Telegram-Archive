@@ -368,7 +368,8 @@ class TestSweepStoresRichMessages(unittest.TestCase):
         result = self._run(self.backup._process_message(self._make_message(None), CHAT_ID))
         self.assertEqual(result["text"], "")
         self.assertNotIn("rich_message", result["raw_data"])
-        self.assertNotIn("entities", result["raw_data"])
+        # An empty formatting list: the text is known to have none.
+        self.assertEqual(result["raw_data"]["entities"], [])
 
     def _partial_message(self):
         """A sweep message whose tree arrived cut short."""

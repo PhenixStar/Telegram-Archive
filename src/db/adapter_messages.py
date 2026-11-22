@@ -10,13 +10,13 @@ import re
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import and_, delete, exists, func, literal, or_, select, union_all, update
+from sqlalchemy import and_, delete, exists, func, insert, literal, or_, select, union_all, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from ..message_utils import utcnow_naive
 from .adapter import _strip_tz, retry_on_locked
-from .models import Media, Message, MessageVersion, Reaction, SyncStatus, User
+from .models import Media, MediaVersion, Message, MessageSnapshot, MessageVersion, Reaction, SyncStatus, User
 
 
 def _is_nonblank_text(value: Any) -> bool:
@@ -38,6 +38,7 @@ _MESSAGE_OPTIONAL_UPDATE_KEYS = (
     "reply_to_text",
     "forward_from_id",
     "edit_date",
+    "edit_hide",
     "raw_data",
     "is_outgoing",
     "is_pinned",
@@ -47,8 +48,24 @@ _MESSAGE_OPTIONAL_UPDATE_KEYS = (
 
 
 def _has_raw_payload(value: Any) -> bool:
-    """True when a serialised raw_data blob carries anything worth keeping."""
-    return bool(value) and value != "{}"
+    """True when a serialised raw_data blob carries anything worth keeping.
+
+    An empty formatting list alone (``{"entities": []}``, a read of a message
+    with no formatting and no other extras) is no payload either: it must not
+    replace extras another writer archived, just as ``"{}"`` does not.
+    """
+    if not value or value == "{}":
+        return False
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except (TypeError, ValueError):
+            return True
+    else:
+        parsed = value
+    if not isinstance(parsed, dict):
+        return True
+    return any(key != "entities" or entities != [] for key, entities in parsed.items())
 
 
 # The formatting a read carries in raw_data. A read whose Rich Text Editor tree
@@ -157,14 +174,269 @@ def _message_version_hash(
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _newer_edit_date(current: datetime | None, incoming: datetime | None) -> bool:
-    current = _strip_tz(current)
-    incoming = _strip_tz(incoming)
-    if incoming is None:
+def _formatted_message_version_hash(
+    chat_id: int,
+    message_id: int,
+    text: str | None,
+    date: datetime,
+    entities: list | None,
+) -> str:
+    """The dedup identity of a version whose frozen hash is already taken by other formatting.
+
+    Two edits in one second that change only the formatting leave versions
+    with the same text and the same date, so ``_message_version_hash`` gives
+    both one identity. Only then is the version written under this hash, which
+    adds its entities. Rows written under the frozen hash keep it, so its
+    meaning for every stored row stays the same.
+    """
+    payload = {
+        "chat_id": chat_id,
+        "message_id": message_id,
+        "text": text,
+        "date": _datetime_hash_value(date),
+        "entities": entities or None,
+    }
+    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _parsed_raw_data(raw_data: Any) -> dict | None:
+    """``raw_data`` as a dict; ``{}`` when empty, None when it does not parse to an object."""
+    if isinstance(raw_data, dict):
+        return raw_data
+    if not raw_data:
+        return {}
+    try:
+        parsed = json.loads(raw_data)
+    except (TypeError, ValueError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _json_or_none(value: str | None) -> Any:
+    """A JSON column's value, or None when it is empty or unreadable."""
+    if not value:
+        return None
+    try:
+        return json.loads(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _formatting_of(raw_data: Any) -> list | None:
+    """The formatting entities in ``raw_data``, or None when it has none."""
+    raw = _parsed_raw_data(raw_data)
+    entities = raw.get("entities") if raw else None
+    return entities if isinstance(entities, list) and entities else None
+
+
+def _rich_message_of(raw_data: Any) -> dict | None:
+    """The Rich Text Editor block tree in ``raw_data``, or None when it has none."""
+    raw = _parsed_raw_data(raw_data)
+    rich = raw.get("rich_message") if raw else None
+    return rich if isinstance(rich, dict) and rich else None
+
+
+def _known_formatting_changes(archived_raw_data: Any, entities: list | None, rich_message: dict | None) -> bool:
+    """Whether a read's entities or block tree differ from what the archive knows.
+
+    Only a key the archived ``raw_data`` has is compared. An absent key is
+    unknown, not "no formatting": messages archived before formatting was
+    captured, or by a writer that left an unformatted message's key out, have
+    none. A difference against an unknown key is no edit; the key is filled
+    instead.
+    """
+    raw = _parsed_raw_data(archived_raw_data)
+    if raw is None:
         return False
-    if current is None:
-        return True
-    return incoming > current
+    entities_changed = "entities" in raw and (entities or None) != _formatting_of(raw)
+    rich_changed = "rich_message" in raw and (rich_message or None) != _rich_message_of(raw)
+    return entities_changed or rich_changed
+
+
+def _version_date(date: datetime | None, edit_date: datetime | None, edit_hide: Any) -> datetime | None:
+    """When a text became current: its visible edit, or the send time.
+
+    An ``edit_date`` Telegram hides (``edit_hide``, a reaction) is not an edit
+    of the text, so a text carrying one has been current since it was sent.
+    """
+    if edit_hide:
+        return _strip_tz(date)
+    return _strip_tz(edit_date) or _strip_tz(date)
+
+
+def _keep_archived_formatting(archived_raw_data: Any, incoming_raw_data: str) -> str:
+    """``incoming_raw_data`` with the archived formatting kept in place.
+
+    For a write that is not an edit (an import that renders text its own way,
+    an older read, an edit Telegram hides). The archived formatting keys win;
+    a key the archive does not have is filled from the incoming payload, except
+    an empty formatting list, which never fills one (the archived formatting
+    stays unknown until a read brings some). ``raw_text`` goes with the
+    entities it indexes: when the archive knows the entities, its raw text
+    stays too.
+    """
+    archived = _parsed_raw_data(archived_raw_data) or {}
+    incoming = _parsed_raw_data(incoming_raw_data)
+    if incoming is None:
+        return incoming_raw_data
+    merged = dict(incoming)
+    for key in _FORMATTING_KEYS:
+        if key in archived:
+            merged[key] = archived[key]
+        elif key == "raw_text" and "entities" in archived:
+            merged.pop(key, None)
+        elif key == "entities" and merged.get(key) == []:
+            merged.pop(key)
+    if merged == incoming:
+        return incoming_raw_data
+    return json.dumps(merged) if merged else "{}"
+
+
+def _with_formatting_of(archived_raw_data: Any, incoming_raw_data: Any) -> str:
+    """The archived ``raw_data`` with its formatting keys taken from the incoming one.
+
+    For an edit: the old formatting has gone into the version it supersedes,
+    and the rest of the archived payload stays as it was. A key the incoming
+    read lacks is dropped, so no stale formatting sits beside the new text.
+    """
+    archived = _parsed_raw_data(archived_raw_data)
+    incoming = _parsed_raw_data(incoming_raw_data)
+    if archived is None or incoming is None:
+        return incoming_raw_data if isinstance(incoming_raw_data, str) else json.dumps(incoming or {})
+    merged = dict(archived)
+    for key in _FORMATTING_KEYS:
+        if key in incoming:
+            merged[key] = incoming[key]
+        else:
+            merged.pop(key, None)
+    return json.dumps(merged) if merged else "{}"
+
+
+# The writers whose upserts are reads of the message from Telegram, so a newer
+# edit_date with other formatting is an edit. An import renders text and
+# formatting its own way, so a difference there is not evidence of an edit.
+_TELEGRAM_READ_SOURCES = ("backup", "listener", "sync")
+
+
+# message_snapshots: each kind and the raw_data key its first capture lives
+# under. raw_data keeps that first capture; a later state goes to a row.
+SNAPSHOT_RAW_KEYS = {"poll": "poll", "preview": "webpage"}
+
+
+def _canonical_json(value: Any) -> str:
+    """One spelling of a JSON value, for comparing two states."""
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def _merge_poll_state(kept: dict | None, incoming: dict) -> dict:
+    """The poll a read shows, laid over the newest state the archive kept.
+
+    A read never takes away what the archive knows. A field the read leaves
+    out or sends as None keeps its kept value: a poll update may carry the
+    results alone, and Telegram leaves the per-option counts out while the
+    account has not voted. An option once marked ``correct`` stays marked: a
+    quiz's answer does not change, and a ``min`` update omits it.
+    """
+    state = dict(kept or {})
+    for key, value in incoming.items():
+        if key != "results" and value is not None:
+            state[key] = value
+    incoming_results = incoming.get("results")
+    if isinstance(incoming_results, dict):
+        kept_results = state.get("results") if isinstance(state.get("results"), dict) else {}
+        results = dict(kept_results)
+        if incoming_results.get("total_voters") is not None:
+            results["total_voters"] = incoming_results["total_voters"]
+        options = incoming_results.get("results")
+        if options:
+            known_correct = {
+                option.get("option")
+                for option in kept_results.get("results") or ()
+                if isinstance(option, dict) and option.get("correct")
+            }
+            results["results"] = [
+                {**option, "correct": True}
+                if isinstance(option, dict) and not option.get("correct") and option.get("option") in known_correct
+                else option
+                for option in options
+            ]
+        elif "results" not in results:
+            results["results"] = options
+        state["results"] = results
+    return state
+
+
+def _observed_snapshot_states(raw_data: Any) -> dict[str, dict]:
+    """The poll and preview a read's ``raw_data`` carries, by snapshot kind."""
+    raw = _parsed_raw_data(raw_data)
+    if not raw:
+        return {}
+    return {kind: raw[key] for kind, key in SNAPSHOT_RAW_KEYS.items() if isinstance(raw.get(key), dict) and raw[key]}
+
+
+def _snapshot_plan(
+    archived_raw_data: Any, newest: dict[str, dict], observed: dict[str, dict]
+) -> tuple[list[tuple[str, dict]], dict[str, dict]]:
+    """What a read of a poll or a link preview writes: (rows to add, raw_data keys to fill).
+
+    The state a read is compared with is the newest snapshot row of that kind,
+    or the first capture in ``raw_data`` when there is none. A row is added
+    only when the state differs. When the archive kept no state at all (a
+    message stored before its preview resolved, or by a listener that did not
+    capture polls), a full state fills the missing ``raw_data`` key as the
+    first capture and adds no row. A key that holds something other than an
+    object, or a ``raw_data`` that does not parse, is never filled over.
+    """
+    archived = _parsed_raw_data(archived_raw_data)
+    fillable = archived is not None
+    rows: list[tuple[str, dict]] = []
+    fills: dict[str, dict] = {}
+    for kind, incoming in observed.items():
+        raw_key = SNAPSHOT_RAW_KEYS[kind]
+        first = (archived or {}).get(raw_key)
+        kept = newest.get(kind, first if isinstance(first, dict) else None)
+        state = _merge_poll_state(kept, incoming) if kind == "poll" else incoming
+        if kept is None:
+            full = bool(state.get("answers")) if kind == "poll" else True
+            if full and fillable and raw_key not in (archived or {}):
+                fills[raw_key] = state
+                continue
+        elif _canonical_json(state) == _canonical_json(kept):
+            continue
+        rows.append((kind, state))
+    return rows, fills
+
+
+def _keep_archived_snapshot_keys(archived_raw_data: Any, incoming_raw_data: str) -> str:
+    """``incoming_raw_data`` with the archived poll and preview in place.
+
+    ``raw_data`` keeps the first capture of both: a read with another state
+    adds a ``message_snapshots`` row instead (``_snapshot_plan``). A key the
+    archive does not have is left out here; the snapshot step fills it when
+    the archive kept no state of that kind.
+    """
+    archived = _parsed_raw_data(archived_raw_data)
+    incoming = _parsed_raw_data(incoming_raw_data)
+    if incoming is None:
+        return incoming_raw_data
+    merged = dict(incoming)
+    for key in SNAPSHOT_RAW_KEYS.values():
+        if archived is not None and key in archived:
+            merged[key] = archived[key]
+        else:
+            merged.pop(key, None)
+    if merged == incoming:
+        return incoming_raw_data
+    return json.dumps(merged) if merged else "{}"
+
+
+def _with_snapshot_fills(raw_data: Any, fills: dict[str, dict]) -> str:
+    """``raw_data`` with the missing first captures ``_snapshot_plan`` chose to fill."""
+    merged = dict(_parsed_raw_data(raw_data) or {})
+    merged.update(fills)
+    return json.dumps(merged)
+
 
 logger = logging.getLogger(__name__)
 
@@ -200,6 +472,7 @@ class MessageMixin:
             "reply_to_text": message_data.get("reply_to_text"),
             "forward_from_id": message_data.get("forward_from_id"),
             "edit_date": _strip_tz(message_data.get("edit_date")),
+            "edit_hide": message_data.get("edit_hide"),
             "raw_data": self._serialize_raw_data(message_data.get("raw_data", {})),
             "is_outgoing": message_data.get("is_outgoing", 0),
             "is_pinned": message_data.get("is_pinned", 0),
@@ -224,14 +497,28 @@ class MessageMixin:
         message_id: int,
         text: str | None,
         date: datetime,
+        entities: list | None = None,
+        source: str | None = None,
+        rich_message: dict | None = None,
     ) -> bool:
-        """Best-effort capture of a superseded text into message_versions.
+        """Best-effort capture of a superseded version into message_versions.
 
-        Versioning is plain text only — formatting/entity-only edits produce the
-        same text and are intentionally not versioned. Runs inside a SAVEPOINT so
-        an unexpected failure here can never poison the transaction or abort the
-        message upsert/batch it belongs to (the expected duplicate case is already
-        silenced by ON CONFLICT DO NOTHING on change_hash).
+        A version is the text, its formatting (``entities``, the list that was
+        in ``raw_data["entities"]``, and ``rich_message``, the block tree of a
+        Rich Text Editor message) and the path that saw it (``source``:
+        listener, sync, backup or import). The formatting is not part of the
+        frozen dedup hash: a version is identified by its text and the time it
+        became current, and a formatting-only edit still gets its own row
+        because every visible edit moves the time. Two such edits in one second
+        do not: when the frozen hash is taken by a row with other entities, the
+        version is written under a hash that adds its entities
+        (``_formatting_collision_hash``), so neither formatting is lost. Rows
+        from before migration 022 (``source`` NULL) never collide that way, so
+        every stored row keeps deduplicating exactly as before. Runs inside a
+        SAVEPOINT so an unexpected failure here can never poison the
+        transaction or abort the message upsert/batch it belongs to (the
+        expected duplicate case is already silenced by ON CONFLICT DO NOTHING
+        on change_hash).
         """
         date = _strip_tz(date)
         if date is None:
@@ -250,25 +537,75 @@ class MessageMixin:
             "date": date,
             "change_hash": change_hash,
             "captured_at": utcnow_naive(),
+            "entities": json.dumps(entities) if entities else None,
+            "source": source,
+            "rich_message": json.dumps(rich_message) if rich_message else None,
         }
         try:
             async with session.begin_nested():
                 result = await session.execute(self._insert_message_version_stmt(values))
+                if not result.rowcount:
+                    salted = await self._formatting_collision_hash(session, values, entities)
+                    if salted is not None:
+                        values["change_hash"] = salted
+                        result = await session.execute(self._insert_message_version_stmt(values))
         except Exception as e:
             logger.warning("Could not record a message version (%s); message update continues", type(e).__name__)
             return False
         return bool(result.rowcount)
 
+    @staticmethod
+    async def _formatting_collision_hash(session, values: dict[str, Any], entities: list | None) -> str | None:
+        """The hash to keep a version under when its frozen hash holds other formatting, else None.
+
+        None when the stored row is this very version (same entities), and for
+        a stored row from before migration 022 (``source`` NULL): it never kept
+        its formatting, so a difference against it is not one.
+        """
+        stored = (
+            await session.execute(
+                select(MessageVersion.entities, MessageVersion.source).where(
+                    MessageVersion.change_hash == values["change_hash"]
+                )
+            )
+        ).first()
+        if stored is None or stored.source is None:
+            return None
+        if (_json_or_none(stored.entities) or None) == (entities or None):
+            return None
+        return _formatted_message_version_hash(
+            values["chat_id"], values["message_id"], values["text"], values["date"], entities
+        )
+
+    async def _record_superseded_version(self, session, message: Message, source: str | None) -> bool:
+        """Keep ``message`` as it is now (text, formatting, date) as the version an edit supersedes."""
+        return await self._record_message_version(
+            session=session,
+            chat_id=message.chat_id,
+            message_id=message.id,
+            text=message.text,
+            date=self._message_version_date(message),
+            entities=_formatting_of(message.raw_data),
+            rich_message=_rich_message_of(message.raw_data),
+            source=source,
+        )
+
     def _message_version_date(self, message: Message) -> datetime:
-        return _strip_tz(message.edit_date) or _strip_tz(message.date)
+        return _version_date(message.date, message.edit_date, getattr(message, "edit_hide", None))
 
     def _should_apply_upsert_text(self, existing: Message, values: dict[str, Any]) -> bool:
         """Decide whether a re-scanned/imported message may replace archived text.
 
         Truth table (upsert sources: backup re-scan, gap-fill, import):
-        - same text            -> apply only to bump edit_date, and only when strictly
-                                  newer (``>`` via _newer_edit_date) so identical
-                                  replays are perfect no-ops (reaction-only edits).
+        - same text            -> never bump edit_date: Telegram bumps edit_date
+                                  server-side for reaction-only changes, so
+                                  treating an unchanged-text re-scan as an edit
+                                  produced a phantom "edited" marker. A same-text
+                                  read that changed the formatting or replaced the
+                                  media is an edit through
+                                  ``_is_upsert_formatting_edit`` /
+                                  ``_is_upsert_media_edit`` instead. Non-text
+                                  metadata still refreshes via _pending_update_values.
         - empty -> non-empty   -> always fill (late hydration), even without an
                                   edit_date; caller preserves the existing edit_date.
         - differing text, no incoming edit_date -> refuse: an upsert source with no
@@ -283,7 +620,7 @@ class MessageMixin:
         old_edit_date = _strip_tz(existing.edit_date)
 
         if old_text == new_text:
-            return _newer_edit_date(old_edit_date, new_edit_date)
+            return False
         if (old_text is None or old_text == "") and new_text not in (None, ""):
             return True
         if new_edit_date is None:
@@ -294,19 +631,40 @@ class MessageMixin:
             return True
         return False
 
-    def _should_apply_edit_text(self, existing: Message, new_text: str, edit_date: datetime | None) -> bool:
+    def _should_apply_edit_text(
+        self,
+        existing: Message,
+        new_text: str,
+        edit_date: datetime | None,
+        formatting_changed: bool = False,
+        same_date_applies: bool = False,
+    ) -> bool:
         """Decide whether a live edit event (listener/sync) may replace archived text.
 
         Differs from the upsert policy on the no-edit_date case: a live event with
         ``edit_date=None`` is applied only when the archived row was never edited —
         an already-edited row is never rolled over on date-less evidence (rare
         bot-API edits may hit this; conservative by design, covered by tests).
+
+        The same text is no edit unless ``formatting_changed`` says the event's
+        formatting (or media) differs from the archived one in an edit Telegram
+        shows. Telegram bumps ``edit_date`` for reaction-only changes, so
+        applying a same-text event would move the date with no version and
+        surface a phantom "edited" marker. Such an edit applies with a newer
+        ``edit_date``: every edit moves the date. ``same_date_applies`` lets it
+        apply with the same ``edit_date`` too: the date has one-second
+        resolution and a bot can edit twice within one second, so a live event
+        with other entities at the same date is the newer edit.
         """
         old_edit_date = _strip_tz(existing.edit_date)
         edit_date = _strip_tz(edit_date)
 
-        if existing.text == new_text and old_edit_date == edit_date:
-            return False
+        if existing.text == new_text:
+            if not formatting_changed or edit_date is None:
+                return False
+            if old_edit_date is None or edit_date > old_edit_date:
+                return True
+            return same_date_applies and edit_date == old_edit_date
         if edit_date is None:
             return old_edit_date is None
         if old_edit_date is None:
@@ -333,6 +691,102 @@ class MessageMixin:
         result = await session.execute(stmt.execution_options(populate_existing=True))
         return result.scalar_one_or_none()
 
+    @staticmethod
+    def _fills_unknown_edit_hide(existing: Message, edit_date: datetime | None, edit_hide: int | None) -> bool:
+        """True when ``edit_hide`` fills a flag the archive never knew.
+
+        Rows archived before migration 021 have ``edit_date`` and a NULL flag,
+        and NULL reads as shown, so a reaction Telegram hid still shows a
+        pencil. A later read of the same edit (same ``edit_date``) that carries
+        the flag fills it. That writes an unknown value beside the same date and
+        overwrites nothing the archive captured.
+        """
+        if edit_hide is None or getattr(existing, "edit_hide", None) is not None:
+            return False
+        edit_date = _strip_tz(edit_date)
+        return edit_date is not None and edit_date == _strip_tz(existing.edit_date)
+
+    def _should_write_edit_hide(self, existing: Message, values: dict[str, Any], update_values: dict[str, Any]) -> bool:
+        """edit_hide is Telegram's flag for the edit_date it came with.
+
+        It is written when that date is written and differs from the stored
+        one (a source with no flag, an import, writes NULL there: unknown, not
+        "shown"), or when it fills an unknown flag for the same date. A known
+        flag is never replaced beside an unchanged date.
+        """
+        if "edit_date" in update_values and _strip_tz(update_values["edit_date"]) != _strip_tz(existing.edit_date):
+            return True
+        return self._fills_unknown_edit_hide(existing, values.get("edit_date"), values.get("edit_hide"))
+
+    def _older_read_text_to_keep(self, existing: Message, message_data: dict[str, Any], values: dict[str, Any]) -> bool:
+        """True when a read from Telegram saw text the archive already replaced.
+
+        The backup reads a message, then processes the rest of its batch before
+        writing. An edit in that window reaches the listener, which stores the
+        newer text with its edit_date first. The batch then brings the older
+        text with no edit_date (or an older one), and the upsert rightly keeps
+        the newer text. That older text is still something the archive read from
+        Telegram, so it is kept as a version.
+
+        Only writers that set ``keeps_older_text`` (the backup's own reads)
+        qualify: an import renders text its own way, and a rendering difference
+        must never become a version.
+        """
+        if not message_data.get("keeps_older_text"):
+            return False
+        new_text = values.get("text")
+        if new_text is None or new_text == existing.text:
+            return False
+        if self._should_apply_upsert_text(existing, values):
+            return False
+        old_edit_date = _strip_tz(existing.edit_date)
+        if old_edit_date is None:
+            return False
+        new_edit_date = _strip_tz(values.get("edit_date"))
+        return new_edit_date is None or new_edit_date < old_edit_date
+
+    def _is_upsert_formatting_edit(
+        self, existing: Message, message_data: dict[str, Any], values: dict[str, Any]
+    ) -> bool:
+        """True when a read from Telegram shows an edit that changed only the formatting.
+
+        Same text, other formatting, and an ``edit_date`` newer than the
+        archived one, in an edit Telegram shows (a hidden edit is a reaction).
+        Only formatting the archive knows is compared
+        (``_known_formatting_changes``): a row archived before formatting was
+        captured has its formatting filled, not versioned. Only reads from
+        Telegram qualify: an import renders formatting its own way, and a
+        rendering difference is not an edit.
+        """
+        if message_data.get("version_source") not in _TELEGRAM_READ_SOURCES:
+            return False
+        if values.get("text") != existing.text or values.get("edit_hide"):
+            return False
+        new_edit_date = _strip_tz(values.get("edit_date"))
+        old_edit_date = _strip_tz(existing.edit_date)
+        if new_edit_date is None or (old_edit_date is not None and new_edit_date <= old_edit_date):
+            return False
+        if _parsed_raw_data(values.get("raw_data")) is None:
+            return False
+        return _known_formatting_changes(
+            existing.raw_data, _formatting_of(values.get("raw_data")), _rich_message_of(values.get("raw_data"))
+        )
+
+    @staticmethod
+    def _is_upsert_media_edit(existing: Message, message_data: dict[str, Any], values: dict[str, Any]) -> bool:
+        """True when this read's edit replaced the message's media (``media_replaced``).
+
+        The backup sets the flag when ``keep_replaced_media`` kept the old media
+        as a version for this read. The replacement already kept the text shown
+        beside the old media; the edit's date moves here, as the listener and
+        the sync move it with ``update_message_text(media_changed=True)``.
+        """
+        if not message_data.get("media_replaced"):
+            return False
+        new_edit_date = _strip_tz(values.get("edit_date"))
+        old_edit_date = _strip_tz(existing.edit_date)
+        return new_edit_date is not None and (old_edit_date is None or new_edit_date > old_edit_date)
+
     def _pending_update_values(
         self, existing: Message, message_data: dict[str, Any], values: dict[str, Any]
     ) -> dict[str, Any]:
@@ -346,14 +800,25 @@ class MessageMixin:
         snapshot is immutable.
         """
         update_values = _message_conflict_update_values(message_data, values)
-        if self._should_apply_upsert_text(existing, values):
+        text_applied = self._should_apply_upsert_text(existing, values)
+        formatting_edit = not text_applied and self._is_upsert_formatting_edit(existing, message_data, values)
+        media_edit = (
+            not text_applied and not formatting_edit and self._is_upsert_media_edit(existing, message_data, values)
+        )
+        if text_applied:
             if values.get("edit_date") is None and existing.edit_date is not None:
                 # Text change arrived without edit evidence (e.g. late hydration):
                 # keep the existing edit_date rather than nulling it.
                 update_values.pop("edit_date", None)
+        elif formatting_edit or media_edit:
+            # The text is the same; the edit's date moves, as for a text edit,
+            # so the version it supersedes keeps its own date.
+            update_values.pop("text", None)
         else:
             update_values.pop("text", None)
             update_values.pop("edit_date", None)
+        if not self._should_write_edit_hide(existing, values, update_values):
+            update_values.pop("edit_hide", None)
 
         # raw_data carries capture-time extras (album grouped_id, service payloads,
         # formatting entities, group->supergroup migration pointers). A source
@@ -361,6 +826,41 @@ class MessageMixin:
         # blob should be emptied: no information never overwrites information.
         if not _has_raw_payload(values.get("raw_data")) and _has_raw_payload(getattr(existing, "raw_data", None)):
             update_values.pop("raw_data", None)
+
+        # Formatting belongs to the text it came with. An edit moves the old
+        # formatting into the version it supersedes and writes the new one; any
+        # other write keeps the archived formatting and only fills a missing key.
+        # A read with no extras still says the new text has no formatting: the
+        # archived extras stay and the old formatting goes.
+        archived_raw_data = getattr(existing, "raw_data", None)
+        if formatting_edit:
+            if _has_raw_payload(values.get("raw_data")):
+                update_values["raw_data"] = values["raw_data"]
+            else:
+                update_values["raw_data"] = _with_formatting_of(archived_raw_data, values.get("raw_data") or "{}")
+        elif text_applied:
+            if (
+                not _has_raw_payload(values.get("raw_data"))
+                and _has_raw_payload(archived_raw_data)
+                and _parsed_raw_data(archived_raw_data) is not None
+            ):
+                update_values["raw_data"] = _with_formatting_of(archived_raw_data, values.get("raw_data") or "{}")
+        elif "raw_data" in update_values:
+            update_values["raw_data"] = _keep_archived_formatting(archived_raw_data, update_values["raw_data"])
+
+        # The poll and the link preview keep their first capture. A read that
+        # carried nothing else leaves the archived payload as it is.
+        if "raw_data" in update_values:
+            incoming_raw_data = update_values["raw_data"]
+            pinned = _keep_archived_snapshot_keys(archived_raw_data, incoming_raw_data)
+            if (
+                _has_raw_payload(incoming_raw_data)
+                and not _has_raw_payload(pinned)
+                and _has_raw_payload(archived_raw_data)
+            ):
+                update_values.pop("raw_data")
+            else:
+                update_values["raw_data"] = pinned
 
         # Sender names are capture-time snapshots. A missing/blank snapshot may
         # be hydrated once, but a nonblank archived value is immutable.
@@ -373,7 +873,7 @@ class MessageMixin:
         for key, value in update_values.items():
             if key in ("id", "chat_id"):
                 continue
-            if getattr(existing, key) != value:
+            if getattr(existing, key, None) != value:
                 changed[key] = value
         return changed
 
@@ -393,8 +893,25 @@ class MessageMixin:
         if snapshot is None:
             logger.debug("Upsert no-op: message row vanished during conflict resolution")
             return
+        source = message_data.get("version_source")
         snapshot_values = _without_text_cut_short(snapshot, message_data, values)
-        if not self._pending_update_values(snapshot, message_data, snapshot_values):
+        # A poll or link preview in another state than the newest kept adds a
+        # message_snapshots row; only reads from Telegram count (an import
+        # renders its own way). A missing first capture is filled either way.
+        observed = _observed_snapshot_states(values.get("raw_data"))
+        snapshot_rows: list[tuple[str, dict]] = []
+        snapshot_fills: dict[str, dict] = {}
+        if observed:
+            newest = await self._newest_snapshot_states(session, values["chat_id"], values["id"])
+            snapshot_rows, snapshot_fills = _snapshot_plan(snapshot.raw_data, newest, observed)
+            if source not in _TELEGRAM_READ_SOURCES:
+                snapshot_rows = []
+        if (
+            not self._pending_update_values(snapshot, message_data, snapshot_values)
+            and not self._older_read_text_to_keep(snapshot, message_data, snapshot_values)
+            and not snapshot_rows
+            and not snapshot_fills
+        ):
             return
 
         existing = await self._load_message_for_update(session, values["chat_id"], values["id"])
@@ -404,22 +921,152 @@ class MessageMixin:
 
         # Against the locked row: another writer may have changed its text since the snapshot.
         values = _without_text_cut_short(existing, message_data, values)
-        update_values = self._pending_update_values(existing, message_data, values)
-        if not update_values:
-            return
-        if "text" in update_values:
+        if observed:
+            # Decided again under the row lock: another writer may have added a state.
+            newest = await self._newest_snapshot_states(session, existing.chat_id, existing.id)
+            snapshot_rows, snapshot_fills = _snapshot_plan(existing.raw_data, newest, observed)
+            if source not in _TELEGRAM_READ_SOURCES:
+                snapshot_rows = []
+        if self._older_read_text_to_keep(existing, message_data, values):
             await self._record_message_version(
                 session=session,
                 chat_id=existing.chat_id,
                 message_id=existing.id,
-                text=existing.text,
-                date=self._message_version_date(existing),
+                text=values["text"],
+                date=_version_date(values["date"], values.get("edit_date"), values.get("edit_hide")),
+                entities=_formatting_of(values.get("raw_data")),
+                rich_message=_rich_message_of(values.get("raw_data")),
+                source=source,
             )
+
+        formatting_edit = not self._should_apply_upsert_text(existing, values) and self._is_upsert_formatting_edit(
+            existing, message_data, values
+        )
+        update_values = self._pending_update_values(existing, message_data, values)
+        await self._insert_snapshot_rows(session, existing.chat_id, existing.id, snapshot_rows, source=source)
+        if snapshot_fills:
+            update_values["raw_data"] = _with_snapshot_fills(
+                update_values.get("raw_data", existing.raw_data), snapshot_fills
+            )
+        if not update_values:
+            return
+        if "text" in update_values or formatting_edit:
+            await self._record_superseded_version(session, existing, source)
         await session.execute(
             update(Message)
             .where(and_(Message.chat_id == values["chat_id"], Message.id == values["id"]))
             .values(**update_values)
         )
+
+    async def _newest_snapshot_states(self, session, chat_id: int, message_id: int) -> dict[str, dict]:
+        """The newest kept state of each snapshot kind of one message (``message_snapshots``)."""
+        result = await session.execute(
+            select(MessageSnapshot.kind, MessageSnapshot.payload)
+            .where(and_(MessageSnapshot.chat_id == chat_id, MessageSnapshot.message_id == message_id))
+            .order_by(MessageSnapshot.id.desc())
+        )
+        newest: dict[str, dict] = {}
+        for row in result:
+            if row.kind in newest:
+                continue
+            payload = _parsed_raw_data(row.payload)
+            if payload:
+                newest[row.kind] = payload
+        return newest
+
+    @staticmethod
+    async def _insert_snapshot_rows(
+        session, chat_id: int, message_id: int, rows: list[tuple[str, dict]], *, source: str | None
+    ) -> None:
+        """Add the ``message_snapshots`` rows ``_snapshot_plan`` decided on, observed now."""
+        if not rows:
+            return
+        observed_at = utcnow_naive()
+        await session.execute(
+            insert(MessageSnapshot),
+            [
+                {
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                    "kind": kind,
+                    "payload": json.dumps(payload),
+                    "observed_at": observed_at,
+                    "source": source,
+                }
+                for kind, payload in rows
+            ],
+        )
+
+    @retry_on_locked()
+    async def record_message_snapshots(
+        self,
+        chat_id: int,
+        message_id: int,
+        observed: dict[str, dict],
+        *,
+        source: str,
+    ) -> list[str] | None:
+        """Keep a poll's or a link preview's state when it differs from the newest kept.
+
+        ``observed`` maps a snapshot kind (``poll``, ``preview``) to the state a
+        read shows, in ``raw_data`` shape; a poll state may hold the results
+        alone. Returns the kinds a row was added for (empty when nothing
+        changed), or None when the message is not archived. The listener's edit
+        events and poll updates and the sync's reads come here; the backup's
+        reads go through the message upsert, which applies the same plan.
+        """
+        observed = {kind: state for kind, state in (observed or {}).items() if kind in SNAPSHOT_RAW_KEYS and state}
+        if not observed:
+            return []
+        async with self.db_manager.async_session_factory() as session:
+            snapshot = await self._load_message_snapshot(session, chat_id, message_id)
+            if snapshot is None:
+                return None
+            newest = await self._newest_snapshot_states(session, chat_id, message_id)
+            rows, fills = _snapshot_plan(snapshot.raw_data, newest, observed)
+            if not rows and not fills:
+                return []
+            existing = await self._load_message_for_update(session, chat_id, message_id)
+            if existing is None:
+                return None
+            newest = await self._newest_snapshot_states(session, chat_id, message_id)
+            rows, fills = _snapshot_plan(existing.raw_data, newest, observed)
+            await self._insert_snapshot_rows(session, chat_id, message_id, rows, source=source)
+            if fills:
+                await session.execute(
+                    update(Message)
+                    .where(and_(Message.chat_id == chat_id, Message.id == message_id))
+                    .values(raw_data=_with_snapshot_fills(existing.raw_data, fills))
+                )
+            await session.commit()
+            return [kind for kind, _ in rows]
+
+    async def find_poll_messages(self, poll_id: int) -> list[tuple[int, int, int | None]]:
+        """The (chat_id, message_id, reply_to_top_id) of every archived message holding this poll.
+
+        Telegram's ``UpdateMessagePoll`` names the poll, not the message, and a
+        forwarded poll is the same poll in every chat it reached. The poll's id
+        sits in ``raw_data["poll"]["id"]``; the text match narrows the rows and
+        each one is then checked on its parsed ``raw_data``. It scans the
+        messages table, so the listener caches the answer per poll.
+        """
+        poll_id = int(poll_id)
+        async with self.db_manager.async_session_factory() as session:
+            result = await session.execute(
+                select(Message.chat_id, Message.id, Message.reply_to_top_id, Message.raw_data).where(
+                    and_(
+                        Message.raw_data.like('%"poll"%'),
+                        Message.raw_data.like(f'%"id": {poll_id}%'),
+                    )
+                )
+            )
+            rows = result.all()
+        found = []
+        for row in rows:
+            poll = (_parsed_raw_data(row.raw_data) or {}).get("poll")
+            if isinstance(poll, dict) and poll.get("id") == poll_id:
+                found.append((row.chat_id, row.id, row.reply_to_top_id))
+        return found
 
     async def _insert_or_update_message(self, session, message_data: dict[str, Any]) -> None:
         values = self._message_values(message_data)
@@ -627,9 +1274,13 @@ class MessageMixin:
                 count_result = await session.execute(count_stmt)
                 version_counts.update({row.message_id: int(row.version_count or 0) for row in count_result})
 
+            # The newest kept state of each message's poll and link preview.
+            newest_snapshots = await self._newest_snapshots_of_page(session, chat_id, version_count_message_ids)
+
             # Get reply texts and reactions for each message
             for msg in messages:
                 msg["version_count"] = version_counts.get(msg["id"], 0)
+                msg["snapshots"] = self._snapshots_for_row(msg, newest_snapshots.get(msg["id"], {}))
 
                 if msg.get("reply_to_msg_id") and not msg.get("reply_to_text"):
                     reply_result = await session.execute(
@@ -1005,6 +1656,17 @@ class MessageMixin:
                     and_(MessageVersion.chat_id == chat_id, MessageVersion.message_id == message_id)
                 )
             )
+            # Delete the earlier media an edit replaced, and the later poll and preview states
+            await session.execute(
+                delete(MediaVersion).where(
+                    and_(MediaVersion.chat_id == chat_id, MediaVersion.message_id == message_id)
+                )
+            )
+            await session.execute(
+                delete(MessageSnapshot).where(
+                    and_(MessageSnapshot.chat_id == chat_id, MessageSnapshot.message_id == message_id)
+                )
+            )
             # Delete associated media
             await session.execute(delete(Media).where(and_(Media.chat_id == chat_id, Media.message_id == message_id)))
             # Delete reactions
@@ -1015,6 +1677,18 @@ class MessageMixin:
             await session.execute(delete(Message).where(and_(Message.chat_id == chat_id, Message.id == message_id)))
             await session.commit()
             logger.debug(f"Deleted message {message_id} from chat {chat_id}")
+
+    @retry_on_locked()
+    async def delete_chat_edit_history(self, chat_id: int) -> None:
+        """Delete a chat's earlier media (``media_versions``) and later poll/preview states (``message_snapshots``).
+
+        For the chat cleanup that deletes a chat and its messages: these rows
+        hang off the chat's messages, and SQLite does not cascade them.
+        """
+        async with self.db_manager.async_session_factory() as session:
+            await session.execute(delete(MediaVersion).where(MediaVersion.chat_id == chat_id))
+            await session.execute(delete(MessageSnapshot).where(MessageSnapshot.chat_id == chat_id))
+            await session.commit()
 
     @retry_on_locked()
     async def mark_message_deleted(self, chat_id: int, message_id: int, deleted_at: datetime | None = None) -> None:
@@ -1058,6 +1732,17 @@ class MessageMixin:
 
             # Delete from all matching chats (usually just one)
             for chat_id in chat_ids:
+                # Delete the earlier media an edit replaced, and the later poll and preview states
+                await session.execute(
+                    delete(MediaVersion).where(
+                        and_(MediaVersion.chat_id == chat_id, MediaVersion.message_id == message_id)
+                    )
+                )
+                await session.execute(
+                    delete(MessageSnapshot).where(
+                        and_(MessageSnapshot.chat_id == chat_id, MessageSnapshot.message_id == message_id)
+                    )
+                )
                 # Delete associated media
                 await session.execute(
                     delete(Media).where(and_(Media.chat_id == chat_id, Media.message_id == message_id))
@@ -1081,6 +1766,11 @@ class MessageMixin:
         new_text: str,
         edit_date: datetime | None,
         text_may_be_truncated: bool = False,
+        *,
+        edit_hide: int | None = None,
+        formatting: dict[str, Any] | None = None,
+        source: str | None = None,
+        media_changed: bool = False,
     ) -> str:
         """Update a message's text and edit_date.
 
@@ -1094,8 +1784,31 @@ class MessageMixin:
         could not be completed. When the archived text starts with it, it is
         that text cut short: the archive keeps its text and edit date and the
         edit is a no-op. Any other text is an edit as usual.
+
+        ``edit_hide`` is Telegram's flag for that ``edit_date`` and is written
+        beside it (None: the caller does not know it). ``source`` names the
+        caller's path (``listener`` or ``sync``) on the version it writes.
+
+        ``formatting`` is the formatting keys the event carries
+        (``message_formatting``: ``entities``, ``raw_text``, ``rich_message``).
+        With it an edit also replaces the archived formatting, and an edit that
+        changed only the formatting is an edit too, when Telegram shows it and
+        its ``edit_date`` is newer (or, from the listener, the same with other
+        entities): it gets a version and moves ``edit_date``. Only formatting
+        the archive knows is compared: a key the archived ``raw_data`` lacks is
+        filled, with no version.
+
+        ``media_changed`` says the same edit replaced the message's photo or
+        file (``keep_replaced_media`` kept the old one): it is an edit even when
+        the caption stayed the same, so it moves ``edit_date`` like a
+        formatting-only edit does.
+
+        An applied edit writes the version it supersedes first: the old text,
+        its formatting and its date.
         """
         edit_date = _strip_tz(edit_date)
+        entities = formatting.get("entities") if formatting is not None else None
+        rich_message = formatting.get("rich_message") if formatting is not None else None
         async with self.db_manager.async_session_factory() as session:
             message = await self._load_message_for_update(session, chat_id, message_id)
             if message is None:
@@ -1106,26 +1819,161 @@ class MessageMixin:
                 logger.debug("Edit no-op: the text may be truncated (it prefixes the archived text)")
                 return "noop"
 
-            if not self._should_apply_edit_text(message, new_text, edit_date):
-                logger.debug("Edit no-op: message already current")
+            entities_changed = False
+            formatting_changed = False
+            if formatting is not None and not edit_hide:
+                raw = _parsed_raw_data(message.raw_data)
+                entities_changed = (
+                    raw is not None and "entities" in raw and (entities or None) != _formatting_of(raw)
+                )
+                formatting_changed = _known_formatting_changes(message.raw_data, entities, rich_message)
+            # The same edit_date applies only to a live event with other
+            # entities. A block tree also carries file references, which
+            # Telegram refreshes, so a tree alone never counts at the same date.
+            same_date_applies = source == "listener" and entities_changed
+            if not self._should_apply_edit_text(
+                message, new_text, edit_date, formatting_changed or (media_changed and not edit_hide), same_date_applies
+            ):
+                # Not an edit: the same text and formatting (a reaction moves
+                # edit_date), an edit Telegram hides, or older evidence. The
+                # archived formatting stays; a key the row never had is filled
+                # when the text is the same, since it describes that text. An
+                # unknown edit_hide flag for the archived edit_date is filled too.
+                values: dict[str, Any] = {}
+                if formatting is not None and message.text == new_text:
+                    filled = self._fill_missing_formatting(message.raw_data, formatting)
+                    if filled is not None:
+                        values["raw_data"] = filled
+                if self._fills_unknown_edit_hide(message, edit_date, edit_hide):
+                    values["edit_hide"] = edit_hide
+                if values:
+                    await session.execute(
+                        update(Message)
+                        .where(and_(Message.chat_id == chat_id, Message.id == message_id))
+                        .values(**values)
+                    )
+                    await session.commit()
+                    logger.debug("Edit no-op text, unknown details filled")
+                else:
+                    logger.debug("Edit no-op: message already current")
                 return "noop"
 
-            if message.text != new_text:
-                await self._record_message_version(
-                    session=session,
-                    chat_id=chat_id,
-                    message_id=message_id,
-                    text=message.text,
-                    date=self._message_version_date(message),
-                )
+            await self._record_superseded_version(session, message, source)
+            values = {"text": new_text, "edit_date": edit_date, "edit_hide": edit_hide}
+            if formatting is not None:
+                values["raw_data"] = _with_formatting_of(message.raw_data, formatting)
             await session.execute(
-                update(Message)
-                .where(and_(Message.chat_id == chat_id, Message.id == message_id))
-                .values(text=new_text, edit_date=edit_date)
+                update(Message).where(and_(Message.chat_id == chat_id, Message.id == message_id)).values(**values)
             )
             await session.commit()
             logger.debug("Updated archived message text")
             return "applied"
+
+    @staticmethod
+    def _fill_missing_formatting(raw_data: Any, formatting: dict[str, Any]) -> str | None:
+        """``raw_data`` with the formatting keys it lacks added from ``formatting``; None when nothing is added.
+
+        Rows archived before formatting was captured have no entities. A later
+        event that is not an edit may fill them, and never replaces a key the
+        archive already holds. ``raw_text`` comes with the entities it indexes.
+        """
+        raw = _parsed_raw_data(raw_data)
+        if raw is None:
+            return None
+        raw = dict(raw)
+        changed = False
+        if "entities" not in raw and isinstance(formatting.get("entities"), list):
+            raw["entities"] = formatting["entities"]
+            if formatting.get("raw_text") is not None and "raw_text" not in raw:
+                raw["raw_text"] = formatting["raw_text"]
+            changed = True
+        if formatting.get("rich_message") and "rich_message" not in raw:
+            raw["rich_message"] = formatting["rich_message"]
+            changed = True
+        return json.dumps(raw) if changed else None
+
+    async def get_unflagged_edit_ids(self, chat_id: int) -> set[int]:
+        """IDs of a chat's messages with ``edit_date`` set and no ``edit_hide`` flag.
+
+        These rows were archived before migration 021 kept the flag. The sync
+        pass fills the flag for them from the message it already fetched when
+        the edit_date matches, so a reaction Telegram hid stops showing as an
+        edit. The set shrinks to nothing as the flags are filled.
+        """
+        async with self.db_manager.async_session_factory() as session:
+            stmt = select(Message.id).where(
+                and_(
+                    Message.chat_id == chat_id,
+                    Message.edit_date.isnot(None),
+                    Message.edit_hide.is_(None),
+                    or_(Message.is_deleted == 0, Message.is_deleted.is_(None)),
+                )
+            )
+            result = await session.execute(stmt)
+            return {row.id for row in result}
+
+    async def get_edit_hide_backfill_rows(self, chat_id: int) -> list[tuple[int, datetime]]:
+        """The work list of ``backfill-details`` for one chat: ``(message_id, edit_date)``.
+
+        A row is listed when it has an ``edit_date``, no ``edit_hide`` and no
+        kept version, and is not deleted. A kept version means a real edit the
+        archive saw, whose pencil stays whatever the flag says; Telegram no
+        longer serves a deleted message. One chat at a time, so the query is a
+        range of the primary key and the list stays the size of one chat.
+        Filling the flag takes a row off the list.
+        """
+        has_version = (
+            select(MessageVersion.id)
+            .where(
+                and_(
+                    MessageVersion.chat_id == Message.chat_id,
+                    MessageVersion.message_id == Message.id,
+                )
+            )
+            .exists()
+        )
+        stmt = (
+            select(Message.id, Message.edit_date)
+            .where(
+                and_(
+                    Message.chat_id == chat_id,
+                    Message.edit_date.isnot(None),
+                    Message.edit_hide.is_(None),
+                    or_(Message.is_deleted == 0, Message.is_deleted.is_(None)),
+                    ~has_version,
+                )
+            )
+            .order_by(Message.id)
+        )
+        async with self.db_manager.async_session_factory() as session:
+            result = await session.execute(stmt)
+            return [(row.id, row.edit_date) for row in result]
+
+    @retry_on_locked()
+    async def fill_edit_hide(self, chat_id: int, message_id: int, edit_date: datetime, edit_hide: int) -> bool:
+        """Fill an unknown ``edit_hide`` for the ``edit_date`` the archive holds.
+
+        Writes only when the stored flag is NULL and the stored edit_date is
+        this one, so it fills an unknown value beside the same date and
+        overwrites nothing. Text, edit_date and versions are left alone.
+        Returns True when a row changed.
+        """
+        edit_date = _strip_tz(edit_date)
+        async with self.db_manager.async_session_factory() as session:
+            result = await session.execute(
+                update(Message)
+                .where(
+                    and_(
+                        Message.chat_id == chat_id,
+                        Message.id == message_id,
+                        Message.edit_date == edit_date,
+                        Message.edit_hide.is_(None),
+                    )
+                )
+                .values(edit_hide=1 if edit_hide else 0)
+            )
+            await session.commit()
+            return bool(result.rowcount)
 
     async def backfill_is_outgoing(self, owner_id: int) -> None:
         """Backfill is_outgoing flag for messages sent by the owner."""
@@ -1154,6 +2002,9 @@ class MessageMixin:
             deleted_at = None
         sender_name = getattr(message, "sender_name", None)
         sender_name = sender_name.strip() if _is_nonblank_text(sender_name) else None
+        edit_hide = getattr(message, "edit_hide", None)
+        if not isinstance(edit_hide, int):
+            edit_hide = None
 
         return {
             "id": message.id,
@@ -1167,6 +2018,7 @@ class MessageMixin:
             "reply_to_text": message.reply_to_text,
             "forward_from_id": message.forward_from_id,
             "edit_date": message.edit_date,
+            "edit_hide": edit_hide,
             "raw_data": message.raw_data,
             "created_at": message.created_at,
             "is_outgoing": message.is_outgoing,
@@ -1185,8 +2037,29 @@ class MessageMixin:
             "date": row.date,
         }
 
+    def _message_version_detail_to_dict(self, row: MessageVersion) -> dict[str, Any]:
+        """A version for the edit history: the export fields plus when and by which path it was
+        captured and its own formatting (``entities``, ``rich_message``; None when unknown)."""
+        entities = _json_or_none(row.entities)
+        rich_message = _json_or_none(row.rich_message)
+        return {
+            **self._message_version_to_dict(row),
+            "captured_at": row.captured_at,
+            "source": row.source,
+            "entities": entities if isinstance(entities, list) and entities else None,
+            "rich_message": rich_message if isinstance(rich_message, dict) and rich_message else None,
+        }
+
     async def get_message_versions(self, chat_id: int, message_id: int, limit: int = 100) -> list[dict[str, Any]]:
-        """Get preserved previous text versions for a message."""
+        """Get preserved previous versions for a message, newest first.
+
+        A version whose media an edit replaced carries it as ``media``, a list
+        of ``_media_version_to_dict`` rows: the media kept in ``media_versions``
+        with the same ``date``, which is when that text and that media became
+        current together. Earlier media with no text version of its date (the
+        text version could not be written) is listed as its own version, with
+        ``text`` None and ``media_only`` True, so no kept file goes unlisted.
+        """
         async with self.db_manager.async_session_factory() as session:
             stmt = (
                 select(MessageVersion)
@@ -1195,7 +2068,176 @@ class MessageMixin:
                 .limit(limit)
             )
             result = await session.execute(stmt)
-            return [self._message_version_to_dict(row) for row in result.scalars()]
+            versions = [self._message_version_detail_to_dict(row) for row in result.scalars()]
+
+            # Every earlier media of the message, in the order it was kept: its
+            # position (1, 2, 3...) is the number get_media_version takes. A
+            # message has a handful at most.
+            media_stmt = (
+                select(MediaVersion)
+                .where(and_(MediaVersion.chat_id == chat_id, MediaVersion.message_id == message_id))
+                .order_by(MediaVersion.id)
+            )
+            media_rows = (await session.execute(media_stmt)).scalars().all()
+
+        if not media_rows:
+            return versions
+        numbers = {media_row.id: position for position, media_row in enumerate(media_rows, start=1)}
+        media_rows = sorted(media_rows, key=lambda row: (row.date, row.id), reverse=True)[:limit]
+        by_date: dict[datetime, dict[str, Any]] = {}
+        for version in versions:
+            by_date.setdefault(version["date"], version)
+        for media_row in media_rows:
+            media = self._media_version_to_dict(media_row)
+            media["number"] = numbers[media_row.id]
+            version = by_date.get(media_row.date)
+            if version is None:
+                version = {
+                    "chat_id": media_row.chat_id,
+                    "message_id": media_row.message_id,
+                    "text": None,
+                    "date": media_row.date,
+                    "captured_at": media_row.captured_at,
+                    "source": media_row.source,
+                    "entities": None,
+                    "rich_message": None,
+                    "media_only": True,
+                }
+                by_date[media_row.date] = version
+                versions.append(version)
+            version.setdefault("media", []).append(media)
+        versions.sort(key=lambda version: version["date"], reverse=True)
+        return versions[:limit]
+
+    @staticmethod
+    def _media_version_to_dict(row: MediaVersion) -> dict[str, Any]:
+        """An earlier media for the edit history. ``file_path`` is for the web
+        layer, which turns it into a URL and never sends it."""
+        return {
+            "id": row.id,
+            "type": row.type,
+            "file_name": row.file_name,
+            "file_path": row.file_path,
+            "file_size": row.file_size,
+            "mime_type": row.mime_type,
+            "width": row.width,
+            "height": row.height,
+            "duration": row.duration,
+            "downloaded": bool(row.downloaded),
+            "skip_reason": row.skip_reason,
+            "first_seen": row.first_seen,
+            "date": row.date,
+            "captured_at": row.captured_at,
+            "source": row.source,
+        }
+
+    async def get_media_version(self, chat_id: int, message_id: int, number: int) -> dict[str, Any] | None:
+        """One earlier media of one message in one chat, for a bytes route.
+
+        ``number`` is the media's position among the message's earlier media in
+        the order they were kept (1 for the first), as ``get_message_versions``
+        numbers them, so a URL names no archive-wide id. Chat-bound in SQL:
+        another chat or message finds nothing.
+        """
+        if number < 1:
+            return None
+        async with self.db_manager.async_session_factory() as session:
+            row = (
+                await session.execute(
+                    select(MediaVersion)
+                    .where(and_(MediaVersion.chat_id == chat_id, MediaVersion.message_id == message_id))
+                    .order_by(MediaVersion.id)
+                    .offset(number - 1)
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if row is None:
+                return None
+            return {
+                "id": row.media_id,
+                "message_id": row.message_id,
+                "chat_id": row.chat_id,
+                "type": row.type,
+                "file_path": row.file_path,
+                "file_name": row.file_name,
+                "file_size": row.file_size,
+                "mime_type": row.mime_type,
+                "downloaded": row.downloaded,
+            }
+
+    async def get_message_snapshots(self, chat_id: int, message_id: int) -> list[dict[str, Any]]:
+        """Every later poll or link-preview state kept for one message, oldest first."""
+        async with self.db_manager.async_session_factory() as session:
+            result = await session.execute(
+                select(MessageSnapshot)
+                .where(and_(MessageSnapshot.chat_id == chat_id, MessageSnapshot.message_id == message_id))
+                .order_by(MessageSnapshot.id.asc())
+            )
+            return [
+                {
+                    "kind": row.kind,
+                    "payload": _parsed_raw_data(row.payload),
+                    "observed_at": row.observed_at,
+                    "source": row.source,
+                }
+                for row in result.scalars()
+            ]
+
+    async def _newest_snapshots_of_page(
+        self, session, chat_id: int, message_ids: list[int]
+    ) -> dict[int, dict[str, dict[str, Any]]]:
+        """For a page of messages, the newest ``message_snapshots`` row of each kind and how many there are.
+
+        Keyed by message id, then by kind. Two indexed reads whatever the number
+        of rows: the counts and newest ids grouped, then those rows.
+        """
+        if not message_ids:
+            return {}
+        groups = (
+            await session.execute(
+                select(
+                    MessageSnapshot.message_id,
+                    MessageSnapshot.kind,
+                    func.max(MessageSnapshot.id).label("newest_id"),
+                    func.count(MessageSnapshot.id).label("row_count"),
+                )
+                .where(and_(MessageSnapshot.chat_id == chat_id, MessageSnapshot.message_id.in_(message_ids)))
+                .group_by(MessageSnapshot.message_id, MessageSnapshot.kind)
+            )
+        ).all()
+        if not groups:
+            return {}
+        rows_result = await session.execute(
+            select(MessageSnapshot).where(MessageSnapshot.id.in_([group.newest_id for group in groups]))
+        )
+        by_id = {row.id: row for row in rows_result.scalars()}
+        newest: dict[int, dict[str, dict[str, Any]]] = {}
+        for group in groups:
+            row = by_id.get(group.newest_id)
+            payload = _parsed_raw_data(row.payload) if row is not None else None
+            if not payload:
+                continue
+            newest.setdefault(group.message_id, {})[group.kind] = {
+                "payload": payload,
+                "observed_at": row.observed_at,
+                "source": row.source,
+                "count": int(group.row_count or 0),
+            }
+        return newest
+
+    @staticmethod
+    def _snapshots_for_row(msg: dict[str, Any], newest: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        """A row's ``snapshots``: per kind the newest state, and whether it differs from the first capture."""
+        raw = msg.get("raw_data") if isinstance(msg.get("raw_data"), dict) else {}
+        snapshots = {}
+        for kind, snapshot in newest.items():
+            first = raw.get(SNAPSHOT_RAW_KEYS.get(kind, kind))
+            snapshots[kind] = {
+                **snapshot,
+                "differs_from_first": not isinstance(first, dict)
+                or _canonical_json(first) != _canonical_json(snapshot["payload"]),
+            }
+        return snapshots
 
     def _message_versions_query(
         self,

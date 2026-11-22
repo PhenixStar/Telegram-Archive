@@ -48,6 +48,7 @@ class TestSyncDeletionsPairsById:
         db.delete_message = AsyncMock()
         db.mark_message_deleted = AsyncMock()
         db.update_message_text = AsyncMock(return_value="applied")
+        db.get_unflagged_edit_ids = AsyncMock(return_value=set())
         backup = _bare_backup(db=db)
         backup.client.get_messages = AsyncMock(return_value=remote)
         return backup, db
@@ -68,7 +69,17 @@ class TestSyncDeletionsPairsById:
 
         db.delete_message.assert_not_awaited()
         db.mark_message_deleted.assert_not_awaited()
-        db.update_message_text.assert_awaited_once_with(-100, 3, "new three", edited, text_may_be_truncated=False)
+        db.update_message_text.assert_awaited_once_with(
+            -100,
+            3,
+            "new three",
+            edited,
+            text_may_be_truncated=False,
+            edit_hide=0,
+            formatting={"entities": []},
+            source="sync",
+            media_changed=False,
+        )
 
 
 # ---------------------------------------------------------------------------

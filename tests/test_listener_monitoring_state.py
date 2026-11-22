@@ -61,13 +61,13 @@ class TestBlockedDeletions:
         assert "message ids: 3, 4" in blocked_lines[0]
         assert str(CHAT) not in blocked_lines[0]
 
-    async def test_blocked_edits_do_not_count_as_blocked_deletions(self):
+    async def test_edits_never_use_the_deletion_budget(self):
         listener, handlers, db, config = _make_listener_with_handlers(mass_operation_threshold=1)
         message = MagicMock(id=5, edit_date=None, message="t")
         event = MagicMock(chat_id=CHAT, message=message)
         for _ in range(3):
             await handlers[events.MessageEdited](event)
-        assert listener._protector.stats["operations_blocked"] >= 1
+        assert listener._protector.stats["operations_blocked"] == 0
         assert listener.stats["deletions_blocked"] == 0
 
     async def test_skipped_deletions_still_stamp_the_last_update(self):

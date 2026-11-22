@@ -1,6 +1,5 @@
 """Data extraction mixin for TelegramBackup."""
 
-import base64
 import logging
 import re
 
@@ -21,7 +20,11 @@ from telethon.utils import get_peer_id
 
 from .message_utils import (
     extract_extended_media_details,
+    extract_poll_state,
     extract_webpage_preview,
+    media_file_id,
+    media_read_date,
+    message_edit_hide,
     sender_display_name,
     serialize_message_entity,
 )
@@ -281,9 +284,15 @@ class BackupExtractionMixin:
             "reply_to_text": None,
             "forward_from_id": self._extract_forward_from_id(message),
             "edit_date": message.edit_date,
+            "edit_hide": message_edit_hide(message),
             "raw_data": {},
             "is_outgoing": 1 if message.out else 0,
             "is_pinned": 1 if getattr(message, "pinned", False) else 0,
+            # A read from Telegram: when the listener stored a newer edit while
+            # this batch was pending, the upsert keeps this text as a version.
+            "keeps_older_text": True,
+            # The path named on any version this read writes.
+            "version_source": "backup",
         }
 
         # Preserve service-action metadata (e.g. forum topic creations and
@@ -361,6 +370,9 @@ class BackupExtractionMixin:
             if rich_entities:
                 message_data["raw_data"]["entities"] = rich_entities
             message_data["raw_data"]["rich_message"] = rich_message_payload(rich)
+        # An empty list says "no formatting", so a later edit that only adds
+        # some is an edit; an absent key (a row from an older release) is unknown.
+        message_data["raw_data"].setdefault("entities", [])
 
         # Handle media
         if message.media:
@@ -389,53 +401,37 @@ class BackupExtractionMixin:
             # Handle Polls specially (store structure in raw_data, do not download)
             # v6.0.0: Poll type is detected by presence of raw_data['poll']
             if isinstance(message.media, MessageMediaPoll):
-                poll = message.media.poll
-                results = message.media.results
-
-                # Parse results if available
-                results_data = None
-                if results:
-                    try:
-                        results_list = []
-                        if results.results:
-                            for r in results.results:
-                                results_list.append(
-                                    {
-                                        "option": base64.b64encode(r.option).decode("ascii"),
-                                        "voters": r.voters,
-                                        "correct": r.correct,
-                                    }
-                                )
-                        results_data = {"total_voters": results.total_voters, "results": results_list}
-                    except Exception as e:
-                        logger.warning(f"Error parsing poll results: {e}")
-
-                # Store poll structure
-                # Convert TextWithEntities to strings for JSON serialization
-                question_text = self._text_with_entities_to_string(getattr(poll, "question", ""))
-                message_data["raw_data"]["poll"] = {
-                    "id": getattr(poll, "id", None),
-                    "question": question_text,
-                    "answers": [
-                        {
-                            "text": self._text_with_entities_to_string(getattr(a, "text", "")),
-                            "option": base64.b64encode(a.option).decode("ascii"),
-                        }
-                        for a in poll.answers
-                    ],
-                    "closed": poll.closed,
-                    "public_voters": poll.public_voters,
-                    "multiple_choice": poll.multiple_choice,
-                    "quiz": poll.quiz,
-                    "results": results_data,
-                }
+                message_data["raw_data"]["poll"] = extract_poll_state(message.media.poll, message.media.results)
 
             elif self.config.should_download_media_for_chat(chat_id):
                 # v6.0.0: Download media and store data for later insertion
                 # (media is inserted AFTER message to satisfy FK constraint)
+                # An edit can replace the photo or file. The old media is kept
+                # as a version before the new one is downloaded into its row,
+                # so the old file is never overwritten in place.
+                telegram_file_id = media_file_id(message.media)
+                replaced = await self.db.keep_replaced_media(
+                    chat_id,
+                    message.id,
+                    self._get_media_type(message.media),
+                    telegram_file_id,
+                    source="backup",
+                    edit_date=message.edit_date,
+                    edit_hide=message_edit_hide(message),
+                )
                 media_result = await self._process_media(message, chat_id)
                 if media_result:
+                    # The file's identity, so the write lands only where this
+                    # file belongs (insert_media), and the date and path to keep
+                    # it under when another writer stored other media first.
+                    media_result.setdefault("telegram_file_id", telegram_file_id)
+                    media_result.setdefault("version_date", media_read_date(message))
+                    media_result.setdefault("version_source", "backup")
                     message_data["_media_data"] = media_result
+                if replaced is True:
+                    # This read's edit replaced the media: the upsert takes its
+                    # edit_date even when the caption stayed the same.
+                    message_data["media_replaced"] = True
 
         # Extract reactions if available
         reactions_data = []

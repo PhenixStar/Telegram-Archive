@@ -764,3 +764,179 @@ def normalize_configured_chat_ids(configured: set[int], existing_ids: set[int]) 
         unresolved += 1
         normalized.add(chat_id)
     return normalized, corrected, unresolved
+
+
+def message_edit_hide(message: object) -> int:
+    """Telegram's ``edit_hide`` flag as the archive stores it: 1 or 0.
+
+    MTProto sets the flag when a message must be shown as not edited even
+    though its ``edit_date`` is set, which is what Telegram does when only the
+    reactions changed. The ``is True`` check keeps a MagicMock fixture at 0.
+    """
+    return 1 if getattr(message, "edit_hide", None) is True else 0
+
+
+def media_read_date(message: object) -> datetime | None:
+    """When the media a read of ``message`` shows became current, as far as the read tells.
+
+    Its edit date when Telegram shows the edit, else its send date: the rule
+    ``message_versions`` dates a text by.
+    """
+    edit_date = getattr(message, "edit_date", None)
+    if isinstance(edit_date, datetime) and not message_edit_hide(message):
+        return edit_date
+    date = getattr(message, "date", None)
+    return date if isinstance(date, datetime) else None
+
+
+def media_file_id(media: object) -> str | None:
+    """Telegram's id of the photo or document behind a message's media, as a string.
+
+    The identity of the file itself: an edit that replaces the media gives the
+    message a new photo or document with a new id, while a caption edit keeps
+    it. None when the media carries no file (a poll, a location, a link
+    preview, which the fork does not download) or the file is inaccessible.
+    Truthy guards, not hasattr: an expired view-once photo keeps a ``photo``
+    attribute that is None.
+    """
+    file_id = None
+    photo = getattr(media, "photo", None)
+    document = getattr(media, "document", None)
+    if photo:
+        file_id = getattr(photo, "id", None)
+    elif document:
+        file_id = getattr(document, "id", None)
+    if not isinstance(file_id, (int, str)) or isinstance(file_id, bool):
+        return None
+    return str(file_id)
+
+
+# The Telegram file id a stored file name starts with: the writers name files
+# ``<file_id>_<original name>`` or ``<file_id>.<ext>``. Telegram's photo and
+# document ids are random 64-bit numbers, so a real one has 15 to 19 digits.
+# A name a sender chose can start with a long number too (a millisecond
+# timestamp has 13 digits, a scanner's date and time 14), so only 15 to 20
+# digits count. A name that still matches by chance replaces nothing by itself:
+# a replacement also needs an edit Telegram shows.
+_STORED_FILE_ID_RE = re.compile(r"^(-?[0-9]{15,20})[._]")
+
+
+def stored_media_file_id(telegram_file_id: str | None, file_name: str | None) -> str | None:
+    """The Telegram file id an archived media row holds, or None when unknown.
+
+    Rows written since migration 023 carry it in ``telegram_file_id``. Older
+    rows carry it as the first part of their file name, so it is read from
+    there. Unknown stays unknown: a row with no file name, or a name of
+    another shape.
+    """
+    if telegram_file_id:
+        return str(telegram_file_id)
+    if not file_name:
+        return None
+    match = _STORED_FILE_ID_RE.match(file_name)
+    return match.group(1) if match else None
+
+
+def message_formatting(message: object) -> dict:
+    """The formatting keys a read of ``message`` carries, in ``raw_data`` shape.
+
+    The same contract the sweep writer stores: ``raw_text`` beside the
+    ``entities`` that index into it (UTF-16 offsets), and the block tree of a
+    Rich Text Editor message. A message with no formatting carries an empty
+    ``entities`` list, so the text is known to have none and a later edit that
+    adds some is an edit; an absent key (a row from an older release) reads as
+    unknown.
+    """
+    # Imported here: rich_message imports this module.
+    from .rich_message import render_rich_message, rich_message_of, rich_message_payload
+
+    rich = rich_message_of(message)
+    if rich is not None:
+        rich_text, rich_entities = render_rich_message(rich)
+        return {"raw_text": rich_text, "entities": rich_entities or [], "rich_message": rich_message_payload(rich)}
+    entities = getattr(message, "entities", None)
+    if not isinstance(entities, (list, tuple)) or not entities:
+        return {"entities": []}
+    raw_text = getattr(message, "raw_text", None)
+    formatting: dict = {"entities": [serialize_message_entity(entity) for entity in entities]}
+    if isinstance(raw_text, str):
+        formatting["raw_text"] = raw_text
+    return formatting
+
+
+def extract_poll_results(results: object) -> dict | None:
+    """A poll's results as ``raw_data["poll"]["results"]`` holds them, or None.
+
+    ``results`` is the ``PollResults`` Telegram sends beside a poll, and alone
+    in an ``UpdateMessagePoll``. Each option's vote count comes with its option
+    bytes in base64. Telegram leaves the per-option counts out while the
+    account has not voted, and the list is then empty; ``total_voters`` is None
+    when Telegram did not send it. None on a payload that does not parse, so a
+    broken one never stands for "no votes".
+    """
+    if results is None:
+        return None
+    import base64
+
+    try:
+        results_list = []
+        for r in getattr(results, "results", None) or ():
+            results_list.append(
+                {
+                    "option": base64.b64encode(r.option).decode("ascii"),
+                    "voters": r.voters,
+                    "correct": r.correct,
+                }
+            )
+        return {"total_voters": getattr(results, "total_voters", None), "results": results_list}
+    except Exception as e:
+        logger.warning(f"Error parsing poll results: {type(e).__name__}")
+        return None
+
+
+def _text_of(value: object) -> str:
+    """A ``TextWithEntities`` (or plain string) as its plain text."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    text = getattr(value, "text", None)
+    return text if isinstance(text, str) else str(value)
+
+
+def extract_poll_state(poll: object, results: object) -> dict:
+    """A poll as ``raw_data["poll"]`` holds it: the question, answers, flags and results.
+
+    The backup stores this shape when it first captures a poll, and
+    ``message_snapshots`` keeps later states in it. ``poll`` may be None (an
+    ``UpdateMessagePoll`` can carry the results alone): only ``results`` is
+    filled then.
+    """
+    import base64
+
+    results_data = extract_poll_results(results)
+    if poll is None:
+        return {"results": results_data}
+    return {
+        "id": getattr(poll, "id", None),
+        "question": _text_of(getattr(poll, "question", "")),
+        "answers": [
+            {
+                "text": _text_of(getattr(a, "text", "")),
+                "option": base64.b64encode(a.option).decode("ascii"),
+            }
+            for a in getattr(poll, "answers", None) or ()
+        ],
+        "closed": getattr(poll, "closed", None),
+        "public_voters": getattr(poll, "public_voters", None),
+        "multiple_choice": getattr(poll, "multiple_choice", None),
+        "quiz": getattr(poll, "quiz", None),
+        "results": results_data,
+    }
+
+
+def extract_media_poll(media: object) -> dict | None:
+    """The poll of a ``MessageMediaPoll`` in ``raw_data["poll"]`` shape, or None for any other media."""
+    if media.__class__.__name__ != "MessageMediaPoll":
+        return None
+    return extract_poll_state(getattr(media, "poll", None), getattr(media, "results", None))
