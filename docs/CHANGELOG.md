@@ -4,6 +4,21 @@ All notable changes to this project are documented here.
 
 For upgrade instructions, see [Upgrading](#upgrading) at the bottom.
 
+## [8.1.0] - 2026-11-23
+
+### Added
+- **Admins from an identity-provider group** (owner request): `OIDC_ADMIN_GROUPS`
+  (e.g. `authentik Admins`) with `OIDC_GROUPS_CLAIM` (default `groups`) grant
+  master alongside `OIDC_ADMIN_USERS`. Group-granted master sessions end when
+  the group leaves the setting and after `OIDC_GROUP_SESSION_HOURS` (default 12),
+  so someone removed from the group in the provider loses master within that time.
+
+### Changed
+- **A permanent delete removes the message's current files too**
+  (`DELETION_MODE=hard`): rows first, files second, with the same reference
+  checks as earlier versions, plus the viewer's cached thumbnails. The default
+  soft delete never touches files.
+
 ## [8.0.0] - 2026-11-23
 
 Rest of the full upstream port (v9.3.1-v9.8.0, owner 2026-11-23). **Schema

@@ -270,6 +270,7 @@ The **Scope** column shows whether each variable applies to the backup scheduler
 | `DEDUPLICATE_MEDIA` | `true` | B | Symlink identical media files across chats to save disk space |
 | `SYNC_DELETIONS_EDITS` | `false` | B | Batch-check ALL messages for edits/deletions each run (expensive!) |
 | `SYNC_DELETIONS_EDITS_DAYS` | `0` | B | Limit `SYNC_DELETIONS_EDITS` to messages posted in the last N days, newest first. `0` re-checks every message. Floored at 0; a non-number stops startup. Changes to older messages wait for a run with `0` |
+| `DELETION_MODE` | `soft` | B | What a deletion Telegram reports does: `soft` keeps the message and marks it deleted (files untouched); `hard` removes the message, its media rows and their files, keeping any file another row still names and any `_shared` file still in use |
 | `VERIFY_MEDIA` | `false` | B | Re-download missing or corrupted media files |
 | `STATS_CALCULATION_HOUR` | `3` | B | Hour (0-23) to recalculate backup statistics daily |
 | `PRIORITY_CHAT_IDS` | - | B | Comma-separated chat IDs to process first in all operations |

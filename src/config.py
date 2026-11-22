@@ -550,7 +550,8 @@ class Config:
         self.listen_deletions = _parse_bool(os.getenv("LISTEN_DELETIONS"), default=False)
         # DELETION_MODE controls what happens when deletion handling is enabled
         # (soft is the default: the archive keeps what it captured):
-        # - hard: legacy mirror behavior; remove archived message records
+        # - hard: legacy mirror behavior; remove the archived message, its media rows
+        #   and their files (a file another row still names is kept)
         # - soft: keep archived messages and mark them deleted
         self.deletion_mode = os.getenv("DELETION_MODE", "soft").strip().lower()
         if self.deletion_mode not in {"hard", "soft"}:
