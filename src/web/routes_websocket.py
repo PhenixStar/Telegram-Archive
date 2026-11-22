@@ -86,16 +86,19 @@ async def handle_realtime_notification(payload: dict):
             )
 
     elif notification_type == "edit":
-        await deps.manager.broadcast_to_chat(
-            chat_id,
-            {
-                "type": "edit",
-                "chat_id": chat_id,
-                "message_id": data.get("message_id"),
-                "new_text": data.get("new_text"),
-                "edit_date": data.get("edit_date"),
-            },
-        )
+        frame = {
+            "type": "edit",
+            "chat_id": chat_id,
+            "message_id": data.get("message_id"),
+            "new_text": data.get("new_text"),
+            "edit_date": data.get("edit_date"),
+        }
+        # Formatting, the hidden-edit flag and a replaced file ride along when
+        # the listener sends them, so a live edit shows like a reloaded one.
+        for key in ("edit_hide", "entities", "media"):
+            if key in data:
+                frame[key] = data[key]
+        await deps.manager.broadcast_to_chat(chat_id, frame)
     elif notification_type == "delete":
         await deps.manager.broadcast_to_chat(
             chat_id,
