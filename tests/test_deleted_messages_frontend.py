@@ -48,6 +48,7 @@ const viewerTimezone = ref('UTC');
 const selectedChat = ref({ id: 7 });
 const messageSearchQuery = ref('');
 const deletedOnly = ref(false);
+const editedOnly = ref(false);
 const openDeletedMessages = ref({});
 const chatStats = ref(null);
 const messages = ref([]);
