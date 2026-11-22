@@ -273,7 +273,7 @@ async def test_a_backup_read_that_replaced_the_media_moves_the_edit():
 
     backup = TelegramBackup.__new__(TelegramBackup)
     backup.client = MagicMock()
-    backup.db = MagicMock(upsert_user=AsyncMock(), keep_replaced_media=AsyncMock(return_value=True))
+    backup.db = MagicMock(upsert_user=AsyncMock(), reconcile_replaced_media=AsyncMock(return_value="replaced"))
     backup.config = MagicMock()
     backup.config.should_download_media_for_chat = MagicMock(return_value=True)
     backup._process_media = AsyncMock(return_value={"id": f"{CHAT}_42_photo", "type": "photo", "downloaded": True})
@@ -289,4 +289,27 @@ async def test_a_backup_read_that_replaced_the_media_moves_the_edit():
     assert data["version_source"] == "backup"
     assert data["keeps_older_text"] is True
     assert data["_media_data"]["telegram_file_id"] == "5987654321098765432"
-    assert backup.db.keep_replaced_media.await_args.kwargs["source"] == "backup"
+    assert backup.db.reconcile_replaced_media.await_args.kwargs["source"] == "backup"
+
+
+async def test_a_backup_read_of_superseded_media_downloads_nothing():
+    """The archive records another file and the read shows no replacing edit: no download, counted."""
+    from telethon.tl.types import MessageMediaPhoto, Photo
+
+    backup = TelegramBackup.__new__(TelegramBackup)
+    backup.client = MagicMock()
+    backup.db = MagicMock(upsert_user=AsyncMock(), reconcile_replaced_media=AsyncMock(return_value="superseded"))
+    backup.config = MagicMock()
+    backup.config.should_download_media_for_chat = MagicMock(return_value=True)
+    backup._process_media = AsyncMock(return_value={"id": f"{CHAT}_42_photo", "type": "photo", "downloaded": True})
+    backup._resolve_forward_source_name = AsyncMock(return_value=None)
+    photo = Photo(id=5987654321098765432, access_hash=0, file_reference=b"", date=None, sizes=[], dc_id=1)
+    message = _message(edit_date=EDITED, media=MessageMediaPhoto(photo=photo), fwd_from=None, post_author=None)
+    message.action = None
+    message.reactions = None
+
+    data = await backup._process_message(message, CHAT)
+
+    backup._process_media.assert_not_awaited()
+    assert "_media_data" not in data and "media_replaced" not in data
+    assert backup.superseded_media_skipped == 1

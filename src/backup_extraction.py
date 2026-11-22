@@ -18,6 +18,7 @@ from telethon.tl.types import (
 )
 from telethon.utils import get_peer_id
 
+from .db.adapter_media import MEDIA_REPLACED, MEDIA_SUPERSEDED
 from .message_utils import (
     extract_extended_media_details,
     extract_poll_state,
@@ -410,7 +411,7 @@ class BackupExtractionMixin:
                 # as a version before the new one is downloaded into its row,
                 # so the old file is never overwritten in place.
                 telegram_file_id = media_file_id(message.media)
-                replaced = await self.db.keep_replaced_media(
+                outcome = await self.db.reconcile_replaced_media(
                     chat_id,
                     message.id,
                     self._get_media_type(message.media),
@@ -419,7 +420,17 @@ class BackupExtractionMixin:
                     edit_date=message.edit_date,
                     edit_hide=message_edit_hide(message),
                 )
-                media_result = await self._process_media(message, chat_id)
+                replaced = outcome == MEDIA_REPLACED
+                media_result = None
+                if outcome == MEDIA_SUPERSEDED:
+                    # The archive records another file for this message and the
+                    # read shows no edit that replaced it (a hidden edit, or one
+                    # missed between reads). Its file would be written nowhere,
+                    # and it must not be kept as an earlier version: it may be
+                    # the file Telegram serves now. Nothing is downloaded.
+                    self._count_superseded_media_skip()
+                else:
+                    media_result = await self._process_media(message, chat_id)
                 if media_result:
                     # The file's identity, so the write lands only where this
                     # file belongs (insert_media), and the date and path to keep
@@ -428,7 +439,7 @@ class BackupExtractionMixin:
                     media_result.setdefault("version_date", media_read_date(message))
                     media_result.setdefault("version_source", "backup")
                     message_data["_media_data"] = media_result
-                if replaced is True:
+                if replaced:
                     # This read's edit replaced the media: the upsert takes its
                     # edit_date even when the caption stayed the same.
                     message_data["media_replaced"] = True
@@ -476,6 +487,19 @@ class BackupExtractionMixin:
 
         # Return message data for batch processing
         return message_data
+
+    def _count_superseded_media_skip(self) -> None:
+        """Count a download skipped because the archive holds other media for the message.
+
+        Counts only, never chat or message ids. ``superseded_media_skipped``
+        runs for the life of this instance.
+        """
+        self.superseded_media_skipped = getattr(self, "superseded_media_skipped", 0) + 1
+        logger.debug(
+            "Media not downloaded: the archive holds other media for the message and the read shows "
+            "no edit that replaced it (%d so far)",
+            self.superseded_media_skipped,
+        )
 
     def _extract_chat_data(self, entity, is_archived: bool = False) -> dict:
         """Extract chat data from entity.

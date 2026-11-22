@@ -334,15 +334,33 @@ def _reaction_rows(snapshot: list[dict]) -> list[dict]:
 def _flag_reaction_snapshot(message, message_data: dict) -> None:
     """Say whether ``message_data["reactions"]`` is a whole, full snapshot.
 
+    Called for messages Telegram returned in a read that carries their
+    reactions: the sweep's ``messages.getHistory`` (``iter_messages``) and
+    ``messages.getMessages`` reads. There ``reactions`` None means the message
+    has no reactions (Telegram leaves the empty field out), so it is a full,
+    empty snapshot, as upstream treats it (``extract_reactions(None) == []``
+    then reconciles down to zero): ``_reactions_full`` is set and the stored
+    reactions are stamped as taken back. Nothing else sets the flag, so a
+    message dict built any other way (an update, an import) never takes a
+    reaction back with an empty list. A message type without the field at all
+    reads no reactions: ``reactions`` becomes None.
+
     The extraction answers ``[]`` both for a message without reactions and
     when it failed part-way, and a failed one would mark every reaction as
     taken back. Each Telegram result yields one entry, so fewer entries than
     results means it failed: ``reactions`` becomes None and nothing is
-    reconciled. A ``min`` payload is partial and flagged ``_reactions_min``.
+    reconciled. A ``min`` payload is partial: flagged ``_reactions_min``, and
+    never full.
     """
-    reactions_obj = getattr(message, "reactions", None)
+    message_data["_reactions_full"] = False
+    if not hasattr(message, "reactions"):
+        message_data["reactions"] = None
+        message_data["_reactions_min"] = False
+        return
+    reactions_obj = message.reactions
     message_data["_reactions_min"] = getattr(reactions_obj, "min", False) is True
     if reactions_obj is None:
+        message_data["_reactions_full"] = isinstance(message_data.get("reactions"), list)
         return
     try:
         expected = len(getattr(reactions_obj, "results", None) or [])
@@ -352,6 +370,8 @@ def _flag_reaction_snapshot(message, message_data: dict) -> None:
     extracted = message_data.get("reactions")
     if not isinstance(extracted, list) or len(extracted) != expected:
         message_data["reactions"] = None
+        return
+    message_data["_reactions_full"] = not message_data["_reactions_min"]
 
 
 class TelegramBackup(BackupMediaMixin, BackupExtractionMixin):
@@ -1843,12 +1863,14 @@ class TelegramBackup(BackupMediaMixin, BackupExtractionMixin):
 
         ``reactions`` None means extraction failed: nothing is reconciled, so
         a shape Telethon changed can never mark a valid reaction as taken
-        back. An empty snapshot can only take reactions back when rows are
-        stored, so one batched probe skips the reaction-free majority. A
-        ``min`` snapshot is partial (Telegram may leave out this account's own
-        reaction), so it is stored only for a message with no rows yet, where
-        it can add reactions and never mark one as taken back. With rows it
-        waits for a full snapshot.
+        back. An empty snapshot takes reactions back only when
+        ``_flag_reaction_snapshot`` found it full (a read that carries the
+        message's reactions, ``reactions`` None there meaning none), and only
+        when rows are stored, so one batched probe skips the reaction-free
+        majority. A ``min`` snapshot is partial (Telegram may leave out this
+        account's own reaction), so it is stored only for a message with no
+        rows yet, where it can add reactions and never mark one as taken back.
+        With rows it waits for a full snapshot.
         """
         probe_ids: list[int] = []
         for msg in batch_data:
@@ -1856,7 +1878,7 @@ class TelegramBackup(BackupMediaMixin, BackupExtractionMixin):
             if msg.get("_reactions_min"):
                 if observed:
                     probe_ids.append(msg["id"])
-            elif observed == []:
+            elif observed == [] and msg.get("_reactions_full") is True:
                 probe_ids.append(msg["id"])
         stored_ids: set[int] = set()
         if probe_ids:
@@ -1869,7 +1891,7 @@ class TelegramBackup(BackupMediaMixin, BackupExtractionMixin):
             if msg.get("_reactions_min"):
                 if not observed or msg["id"] in stored_ids:
                     continue
-            elif not observed and msg["id"] not in stored_ids:
+            elif not observed and (msg.get("_reactions_full") is not True or msg["id"] not in stored_ids):
                 continue
             await self.db.reconcile_reactions(
                 msg["id"], chat_id, _reaction_rows(observed), mark_removed=True, source="backup"
