@@ -8,6 +8,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
+from ..message_utils import is_map_preview_name
 from . import dependencies as deps
 from .dependencies import (
     AUTH_COOKIE_NAME,
@@ -165,6 +166,11 @@ async def serve_media(path: str, download: int = Query(0), user: UserContext = D
     content_type, _ = mimetypes.guess_type(resolved.name)
     if not _is_inline_safe(content_type):
         return FileResponse(resolved, filename=resolved.name, content_disposition_type="attachment")
+    if is_map_preview_name(resolved.name):
+        # A location's map picture is named by its point and never rewritten
+        # (src/map_preview.py), so the browser may keep it; private, as every
+        # file here sits behind the login.
+        return FileResponse(resolved, headers={"Cache-Control": "private, max-age=31536000, immutable"})
     return FileResponse(resolved)
 
 

@@ -586,13 +586,17 @@ def classify_extended_media(media: object) -> str | None:
     return _EXTENDED_MEDIA_TYPES.get(type(media).__name__)
 
 
-def extract_extended_media_details(media: object) -> tuple[str, dict] | None:
+def extract_extended_media_details(media: object, seen_at: datetime | None = None) -> tuple[str, dict] | None:
     """(raw_data key, salient fields) for an extended media kind, else None.
 
     Both writers store the payload under ``raw_data[key]`` so the viewer can
-    render the typed chip official apps show. Field access is defensive
-    (getattr chains) — a Telethon layer change degrades a chip to its bare
+    render the card or chip official apps show. Field access is defensive
+    (getattr chains) — a Telethon layer change degrades a card to its bare
     label, never fails a capture. Nothing here is logged (PII rule).
+
+    ``seen_at`` is when the read saw the message (``message_seen_at``): a live
+    location keeps it as ``at``, the time of the position it shows, because
+    Telegram moves a live location by hidden edits.
     """
     kind = classify_extended_media(media)
     if kind is None:
@@ -607,8 +611,11 @@ def extract_extended_media_details(media: object) -> tuple[str, dict] | None:
                 "title": getattr(media, "title", None),
                 "address": getattr(media, "address", None),
                 "provider": getattr(media, "provider", None),
+                "venue_id": getattr(media, "venue_id", None),
+                "venue_type": getattr(media, "venue_type", None),
                 "lat": getattr(geo, "lat", None),
                 "long": getattr(geo, "long", None),
+                "accuracy_radius": getattr(geo, "accuracy_radius", None),
             }
         elif kind == "invoice":
             details = {
@@ -655,6 +662,7 @@ def extract_extended_media_details(media: object) -> tuple[str, dict] | None:
                 "first_name": getattr(media, "first_name", None),
                 "last_name": getattr(media, "last_name", None),
                 "phone_number": getattr(media, "phone_number", None),
+                "vcard": getattr(media, "vcard", None),
                 "user_id": getattr(media, "user_id", None),
             }
         elif kind == "geo_live":
@@ -663,7 +671,13 @@ def extract_extended_media_details(media: object) -> tuple[str, dict] | None:
                 "lat": getattr(geo, "lat", None),
                 "long": getattr(geo, "long", None),
                 "period": getattr(media, "period", None),
+                "heading": getattr(media, "heading", None),
+                "accuracy_radius": getattr(geo, "accuracy_radius", None),
             }
+            if isinstance(seen_at, datetime):
+                if seen_at.tzinfo is not None:
+                    seen_at = seen_at.astimezone(UTC).replace(tzinfo=None)
+                details["at"] = seen_at.isoformat()
         elif kind == "game":
             game = getattr(media, "game", None)
             details = {
@@ -675,7 +689,112 @@ def extract_extended_media_details(media: object) -> tuple[str, dict] | None:
     except Exception:
         details = {}
     clean = {key: value for key, value in details.items() if isinstance(value, (str, int, float, bool))}
+    if kind in ("geo", "geo_live", "venue") and not payload_has_point(clean):
+        # GeoPointEmpty: a location Telegram no longer resolves. A lone
+        # accuracy radius is no position, so the payload says "unavailable".
+        clean.pop("accuracy_radius", None)
     return kind, clean
+
+
+def _is_number(value: object) -> bool:
+    """A real int or float, never a bool (a JSON true is not a coordinate)."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def payload_has_point(payload: object) -> bool:
+    """True when a stored location payload holds two real coordinates."""
+    return isinstance(payload, dict) and _is_number(payload.get("lat")) and _is_number(payload.get("long"))
+
+
+# The kinds that carry a map point, and so a map picture (src/map_preview.py).
+# The picture is the file of the kind's own media row, named by its point.
+MAP_PREVIEW_TYPES = ("geo", "venue", "geo_live")
+
+# ``map_<16 hex>.jpg`` or ``.png``. No name an older release wrote on these
+# rows (``<id>_<timestamp>.bin``) can match, so a row holds a picture exactly
+# when its file name has this shape.
+_MAP_PREVIEW_NAME_RE = re.compile(r"^map_[0-9a-f]{16}\.(?:jpg|png)$")
+
+
+def is_map_preview_name(file_name: object) -> bool:
+    """True when ``file_name`` (a bare name or a path) is a map picture's name."""
+    if not isinstance(file_name, str) or not file_name:
+        return False
+    return _MAP_PREVIEW_NAME_RE.match(os.path.basename(file_name.replace("\\", "/"))) is not None
+
+
+# The ``skip_reason`` of a location row Telegram serves no picture for (it
+# refused the point, no longer serves the message, or sent no point it can
+# draw). It takes the row off backfill-payloads' picture list, so a refusal is
+# asked once, not on every run. 14 characters: the column holds 16.
+MAP_NOT_SERVED_REASON = "map_not_served"
+
+# The kinds backfill-payloads re-reads, each stored under the raw_data key of
+# the same name. Releases before the payload was kept stored only a media row
+# for a location or a contact, and a contact row also points at the vCard file
+# Telethon wrote in place of a payload.
+PAYLOAD_BACKFILL_TYPES = ("contact", "geo", "geo_live", "venue")
+
+# A vCard Telethon wrote is a few hundred bytes. Anything far larger is not one
+# of those files, so it is not read at all.
+VCARD_MAX_BYTES = 64 * 1024
+
+
+def contact_payload_from_vcard(data: bytes) -> dict | None:
+    """raw_data["contact"] from a vCard file Telethon wrote, or None when it does not parse.
+
+    Older releases asked Telethon to "download" a shared contact, and Telethon
+    wrote this file in place of a payload (``_download_contact``):
+
+        BEGIN:VCARD / VERSION:4.0 / N:{first};{last};;; / FN:{first} {last} /
+        TEL;TYPE=cell;VALUE=uri:tel:+{phone} / END:VCARD
+
+    Telethon puts the first name first in N, against the vCard standard, and
+    it wrote every one of these files, so N is read in Telethon's order. It
+    also put a "+" in front of the number Telegram sent; that one "+" comes
+    off, so the stored number matches a live capture. The whole text is kept
+    under ``vcard``. Nothing here is logged: a name and a phone are message
+    content.
+    """
+    if not isinstance(data, (bytes, bytearray)) or not data or len(data) > VCARD_MAX_BYTES:
+        return None
+    try:
+        text = bytes(data).decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    # Unfold continuation lines (RFC 6350 3.2) before reading properties.
+    lines: list[str] = []
+    for line in text.replace("\r\n", "\n").split("\n"):
+        if line[:1] in (" ", "\t") and lines:
+            lines[-1] += line[1:]
+        elif line:
+            lines.append(line)
+    if not lines or lines[0].strip().upper() != "BEGIN:VCARD":
+        return None
+    names: list[str] | None = None
+    full_name: str | None = None
+    phone: str | None = None
+    for line in lines:
+        prop, sep, value = line.partition(":")
+        if not sep:
+            continue
+        name = prop.split(";", 1)[0].strip().upper()
+        if name == "N" and names is None:
+            names = value.split(";")
+        elif name == "FN" and full_name is None:
+            full_name = value.strip()
+        elif name == "TEL" and phone is None:
+            number = value.strip()
+            if number.lower().startswith("tel:"):
+                number = number[4:]
+            if number.startswith("+"):
+                number = number[1:]
+            phone = number
+    first = names[0].strip() if names else (full_name or "")
+    last = names[1].strip() if names and len(names) > 1 else ""
+    if not first and not last and not phone:
+        return None
+    return {"first_name": first, "last_name": last, "phone_number": phone or "", "vcard": text}
 
 
 def extract_topic_id(message: object) -> int | None:
@@ -774,6 +893,20 @@ def message_edit_hide(message: object) -> int:
     reactions changed. The ``is True`` check keeps a MagicMock fixture at 0.
     """
     return 1 if getattr(message, "edit_hide", None) is True else 0
+
+
+def message_seen_at(message: object) -> datetime | None:
+    """When the state a read of ``message`` shows was current: its edit date, else its send date.
+
+    Unlike media_read_date this counts a hidden edit too: Telegram moves a live
+    location by hidden edits, and the position the read shows dates from the
+    last of them.
+    """
+    edit_date = getattr(message, "edit_date", None)
+    if isinstance(edit_date, datetime):
+        return edit_date
+    date = getattr(message, "date", None)
+    return date if isinstance(date, datetime) else None
 
 
 def media_read_date(message: object) -> datetime | None:

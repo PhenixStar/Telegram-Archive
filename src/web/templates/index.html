@@ -2297,7 +2297,76 @@
                                         </div>
                                     </div>
 
-                                    <!-- Venue, dice, invoice, story, giveaway, live location, game and
+                                    <!-- A location, a venue or a live location: a card with the map
+                                         picture Telegram's own servers drew for the point when the
+                                         archive kept one (served from /media/ like any file, so no tile
+                                         server or third party sees the point), else a pin. Keyed on
+                                         raw_data first: the listener writes no media row for these. The
+                                         card opens the place on OpenStreetMap in a new tab only when
+                                         clicked. A row with the type and no payload yet says so. -->
+                                    <template v-for="card in [locationCard(msg)]" :key="'location-card'">
+                                    <div v-if="card" class="location-card relative mb-2 rounded-lg overflow-hidden text-sm w-full"
+                                        :class="['is-' + card.kind, { 'has-map': card.map }]"
+                                        style="max-width: 320px; background: var(--tg-hover); border-left: 2px solid var(--tg-accent);">
+                                        <component :is="card.url ? 'a' : 'div'" class="flex min-w-0"
+                                            :class="card.map ? 'flex-col' : 'items-center gap-3 px-3 py-2'"
+                                            :href="card.url" :target="card.url ? '_blank' : null"
+                                            :rel="card.url ? 'noopener noreferrer' : null"
+                                            :title="card.url ? 'Open on OpenStreetMap' : null"
+                                            :aria-label="card.url ? `${card.label}. Open on OpenStreetMap` : card.label"
+                                            style="color: inherit; text-decoration: none;">
+                                            <span v-if="card.map" class="location-card-map relative block w-full" style="aspect-ratio: 4 / 3;">
+                                                <img :src="card.map" alt="" loading="lazy" decoding="async" width="320" height="240"
+                                                    class="block w-full h-full object-cover" @error="msg.mapLoadFailed = true">
+                                                <!-- The pin's tip sits on the centre of the picture, which is the point. -->
+                                                <i class="fas fa-location-dot absolute text-3xl" aria-hidden="true"
+                                                    style="top: 50%; left: 50%; transform: translate(-50%, -100%); color: var(--tg-accent); filter: drop-shadow(0 1px 2px rgb(0 0 0 / 0.35));"></i>
+                                            </span>
+                                            <span v-else class="flex shrink-0 items-center justify-center w-10 h-10 rounded-full" aria-hidden="true"
+                                                style="background: var(--tg-accent); color: #fff;">
+                                                <i :class="card.kind === 'geo_live' ? 'fas fa-location-crosshairs' : 'fas fa-location-dot'"></i>
+                                            </span>
+                                            <span class="flex flex-col min-w-0" :class="card.map ? 'px-3 pt-1.5 pb-2 pr-10' : 'pr-8'">
+                                                <span class="font-medium truncate" style="color: var(--tg-text);" dir="auto">{{ card.title }}</span>
+                                                <span v-for="(line, lineIndex) in card.lines" :key="lineIndex" class="text-xs break-words"
+                                                    :class="line.address ? 'line-clamp-2' : 'tabular-nums'" style="color: var(--tg-muted);" dir="auto">{{ line.text }}</span>
+                                            </span>
+                                        </component>
+                                        <button v-if="card.point" type="button" class="absolute bottom-1.5 right-1.5 w-8 h-8 rounded-full flex items-center justify-center hover:opacity-80"
+                                            style="color: var(--tg-accent);"
+                                            @click.stop="copyToClipboard(card.coordinates, 'Coordinates copied')"
+                                            aria-label="Copy coordinates" title="Copy coordinates">
+                                            <i class="fas fa-copy" aria-hidden="true"></i>
+                                        </button>
+                                    </div>
+                                    </template>
+
+                                    <!-- A shared contact: the initials in a peer colour, the name and
+                                         the phone, with call (a tel: link of "+" and digits only) and
+                                         copy, as the Telegram apps draw a contact card. -->
+                                    <template v-for="card in [contactCard(msg)]" :key="'contact-card'">
+                                    <div v-if="card" class="contact-card mb-2 flex items-center gap-3 rounded-lg px-3 py-2 text-sm w-full"
+                                        style="max-width: 320px; background: var(--tg-hover); border-left: 2px solid var(--tg-accent);">
+                                        <span class="flex shrink-0 items-center justify-center w-10 h-10 rounded-full font-semibold text-white"
+                                            :style="{ background: card.fill }" aria-hidden="true">{{ card.initials }}</span>
+                                        <span class="flex flex-col flex-1 min-w-0">
+                                            <span class="font-medium truncate" style="color: var(--tg-text);" dir="auto">{{ card.title }}</span>
+                                            <span v-if="card.line" class="text-xs tabular-nums" style="color: var(--tg-muted);" dir="auto">{{ card.line }}</span>
+                                        </span>
+                                        <a v-if="card.tel" :href="card.tel" class="shrink-0 w-8 h-8 rounded-full flex items-center justify-center hover:opacity-80"
+                                            style="color: var(--tg-accent);" :aria-label="`Call ${card.phone}`" title="Call" @click.stop>
+                                            <i class="fas fa-phone" aria-hidden="true"></i>
+                                        </a>
+                                        <button v-if="card.phone" type="button" class="shrink-0 w-8 h-8 rounded-full flex items-center justify-center hover:opacity-80"
+                                            style="color: var(--tg-accent);"
+                                            @click.stop="copyToClipboard(card.phone, 'Phone copied')"
+                                            aria-label="Copy phone number" title="Copy phone number">
+                                            <i class="fas fa-copy" aria-hidden="true"></i>
+                                        </button>
+                                    </div>
+                                    </template>
+
+                                    <!-- Dice, invoice, story, giveaway, game and
                                          unsupported media (#401). Telegram sends these as message
                                          payloads rather than files, so they have no text and no media
                                          row and used to render as an empty bubble. One typed chip,
@@ -2312,8 +2381,10 @@
                                         </div>
                                     </div>
 
-                                    <!-- Media (show if media exists, even if not yet downloaded) -->
-                                    <div v-if="msg.media?.file_path || msg.media?.type" class="mb-2 space-y-1">
+                                    <!-- Media (show if media exists, even if not yet downloaded). A
+                                         location, a contact or another payload kind has no file, whatever
+                                         an older release left in file_path: its card draws it above. -->
+                                    <div v-if="(msg.media?.file_path || msg.media?.type) && !isMetadataOnlyMedia(msg)" class="mb-2 space-y-1">
                                         <!-- Placeholder for media not yet downloaded -->
                                         <div v-if="!msg.media?.file_path && msg.media?.type" 
                                             class="bg-gray-700/50 rounded-lg p-4 flex items-center gap-3 max-w-md">
@@ -8843,16 +8914,14 @@
                 // rather than files (#401). Each capture writes one raw_data key, so the
                 // first key present decides the chip; nothing here is ever rendered as
                 // HTML, so the values stay inert text.
+                // A location, a venue, a live location and a contact are drawn as cards
+                // (locationCard / contactCard below), not as a chip.
                 const EXTENDED_MEDIA_KINDS = [
-                    { key: 'geo', icon: 'fas fa-location-dot', label: 'Location' },
-                    { key: 'contact', icon: 'fas fa-address-card', label: 'Contact' },
-                    { key: 'venue', icon: 'fas fa-map-marker-alt', label: 'Venue' },
                     { key: 'dice', icon: 'fas fa-dice', label: 'Dice' },
                     { key: 'invoice', icon: 'fas fa-file-invoice-dollar', label: 'Invoice' },
                     { key: 'story', icon: 'fas fa-circle-play', label: 'Story' },
                     { key: 'giveaway', icon: 'fas fa-gift', label: 'Giveaway' },
                     { key: 'giveaway_results', icon: 'fas fa-trophy', label: 'Giveaway results' },
-                    { key: 'geo_live', icon: 'fas fa-location-crosshairs', label: 'Live location' },
                     { key: 'game', icon: 'fas fa-gamepad', label: 'Game' },
                     { key: 'unsupported', icon: 'fas fa-circle-question', label: 'Unsupported media' },
                 ]
@@ -8877,15 +8946,7 @@
                 // reading. Every branch degrades to '' when its fields are missing, so a
                 // payload captured by an older or newer Telethon still shows its label.
                 const describeExtendedMedia = (kind, data) => {
-                    const coords = () => (data.lat != null && data.long != null)
-                        ? `${Number(data.lat).toFixed(5)}, ${Number(data.long).toFixed(5)}` : ''
                     switch (kind) {
-                        case 'geo':
-                            return coords()
-                        case 'contact':
-                            return [[data.first_name, data.last_name].filter(Boolean).join(' '), data.phone_number].filter(Boolean).join(' — ')
-                        case 'venue':
-                            return [data.title, data.address].filter(Boolean).join(' — ') || coords()
                         case 'dice':
                             return [data.emoticon, data.value != null ? `rolled ${data.value}` : ''].filter(Boolean).join(' ')
                         case 'invoice': {
@@ -8914,13 +8975,159 @@
                             ].filter(Boolean).join(' · ')
                         case 'giveaway_results':
                             return data.winners_count != null ? `${data.winners_count} winner${data.winners_count === 1 ? '' : 's'}` : ''
-                        case 'geo_live':
-                            return [coords(), data.period != null ? `for ${Math.round(data.period / 60)} min` : ''].filter(Boolean).join(' · ')
                         case 'game':
                             return [data.title, data.description].filter(Boolean).join(' — ')
                         default:
                             return ''
                     }
+                }
+
+                // The media types that are a Telegram payload, not a file: the mirror
+                // of METADATA_ONLY_MEDIA_TYPES in message_utils.py (a test keeps the two
+                // equal). A row of one of these never draws a file or a "not downloaded"
+                // placeholder, even when an older release left a file_path on it; a
+                // location's map picture is drawn by its card instead.
+                const METADATA_ONLY_TYPES = new Set([
+                    'contact', 'geo', 'poll', 'venue', 'dice', 'invoice', 'story',
+                    'giveaway', 'giveaway_results', 'geo_live', 'game', 'unsupported',
+                ])
+                const isMetadataOnlyMedia = (msg) => METADATA_ONLY_TYPES.has(msg?.media?.type)
+
+                // Location, venue, live location and contact cards. The kind comes from
+                // the raw_data payload first (the listener writes no media row for a
+                // venue or a live location), and from media.type second, for an old
+                // row whose payload is not archived yet. A live location wins over the
+                // plain kinds, as the writers never store both.
+                const PAYLOAD_CARD_KINDS = ['geo_live', 'venue', 'geo', 'contact']
+                const payloadCardKind = (msg) => {
+                    const raw = msg?.raw_data ? getRawData(msg) : null
+                    if (raw && typeof raw === 'object') {
+                        for (const kind of PAYLOAD_CARD_KINDS) {
+                            if (raw[kind] && typeof raw[kind] === 'object') return kind
+                        }
+                    }
+                    const type = msg?.media?.type
+                    return PAYLOAD_CARD_KINDS.includes(type) ? type : null
+                }
+
+                // A point the card may link to: two real numbers inside the globe's
+                // range, never stored text.
+                const cardPoint = (data) => {
+                    const lat = data?.lat
+                    const long = data?.long
+                    if (typeof lat !== 'number' || typeof long !== 'number') return null
+                    if (!Number.isFinite(lat) || !Number.isFinite(long)) return null
+                    if (lat < -90 || lat > 90 || long < -180 || long > 180) return null
+                    return { lat, long }
+                }
+
+                // OpenStreetMap at zoom 16, opened only when the reader clicks: no
+                // account, no ads, open data. The URL is built from the checked numbers.
+                const openStreetMapUrl = (point) => {
+                    if (!point) return null
+                    const lat = point.lat.toFixed(6)
+                    const long = point.long.toFixed(6)
+                    return `https://www.openstreetmap.org/?mlat=${lat}&mlon=${long}#map=16/${lat}/${long}`
+                }
+
+                // "today at 14:05", "yesterday at 09:10", "3 Mar 2025 at 18:00", in the
+                // viewer's timezone. Stored dates are naive UTC.
+                const formatCardStamp = (iso, nowMs = Date.now()) => {
+                    if (!iso) return ''
+                    const utc = moment.utc(iso)
+                    if (!utc.isValid()) return ''
+                    const when = moment.tz ? utc.tz(viewerTimezone.value) : utc.local()
+                    const now = moment.tz ? moment(nowMs).tz(viewerTimezone.value) : moment(nowMs)
+                    const time = when.format('HH:mm')
+                    if (when.isSame(now, 'day')) return `today at ${time}`
+                    if (when.isSame(now.clone().subtract(1, 'day'), 'day')) return `yesterday at ${time}`
+                    return `${when.format('D MMM YYYY')} at ${time}`
+                }
+
+                // The period Telegram sends for a share "until I turn it off".
+                const LIVE_LOCATION_FOREVER = 2147483647
+                // ``map_<16 hex>.jpg|png``: the name of a map picture (map_preview.py).
+                const MAP_PICTURE_NAME = /^map_[0-9a-f]{16}\.(?:jpg|png)$/
+
+                // The card of a location, a venue or a live location, or null. Lines
+                // under the title: the address (a venue), the coordinates to 6 decimals
+                // and the accuracy (a location), or when the last position was taken and,
+                // while the share's period is still ahead, until when it runs (a live
+                // location). It never says a share is live now: the archive does not
+                // follow its updates. ``map`` is the map picture Telegram drew for the
+                // point, kept on the kind's own media row and served by this viewer.
+                const locationCard = (msg, nowMs = Date.now()) => {
+                    const kind = payloadCardKind(msg)
+                    if (!kind || kind === 'contact') return null
+                    const raw = msg.raw_data ? getRawData(msg) : null
+                    const data = raw?.[kind]
+                    const archived = !!data && typeof data === 'object'
+                    const point = archived ? cardPoint(data) : null
+                    const coordinates = point ? `${point.lat.toFixed(6)}, ${point.long.toFixed(6)}` : ''
+                    let title = kind === 'geo_live' ? 'Live location' : 'Location'
+                    if (kind === 'venue' && archived && typeof data.title === 'string' && data.title.trim()) title = data.title
+                    const lines = []
+                    if (!archived) {
+                        lines.push({ text: 'Details not archived' })
+                    } else if (kind === 'venue') {
+                        if (typeof data.address === 'string' && data.address.trim()) lines.push({ text: data.address, address: true })
+                        else if (point) lines.push({ text: coordinates })
+                        if (!point) lines.push({ text: 'Location unavailable' })
+                    } else if (!point) {
+                        lines.push({ text: 'Location unavailable' })
+                    } else if (kind === 'geo') {
+                        lines.push({ text: coordinates })
+                        const radius = data.accuracy_radius
+                        if (typeof radius === 'number' && Number.isFinite(radius) && radius > 0) {
+                            lines.push({ text: `± ${Math.round(radius)} m` })
+                        }
+                    }
+                    if (archived && kind === 'geo_live') {
+                        const updated = formatCardStamp(data.at || msg.edit_date || msg.date, nowMs)
+                        if (point) lines.push({ text: updated ? `Last position, updated ${updated}` : 'Last position' })
+                        const period = data.period
+                        if (period === LIVE_LOCATION_FOREVER) {
+                            lines.push({ text: 'Sharing until turned off' })
+                        } else if (typeof period === 'number' && Number.isFinite(period) && period > 0 && msg.date) {
+                            const end = moment.utc(msg.date).add(period, 'seconds')
+                            if (end.isValid() && end.valueOf() > nowMs) {
+                                lines.push({ text: `Sharing until ${formatCardStamp(end.toISOString(), nowMs)}` })
+                            }
+                        }
+                    }
+                    const label = [title, ...lines.map(line => line.text)].join('. ')
+                    const media = msg.media
+                    const fileName = typeof media?.file_path === 'string' ? media.file_path.split(/[/\\]/).pop() : ''
+                    const map = media && media.type === kind && MAP_PICTURE_NAME.test(fileName) && !msg.mapLoadFailed
+                        ? getMediaUrl(msg)
+                        : null
+                    return { kind, archived, point, coordinates, url: openStreetMapUrl(point), title, lines, label, map: map || null }
+                }
+
+                // The card of a shared contact, or null. The name falls back to the
+                // phone and then to "Contact"; the phone is shown as stored, with a "+"
+                // in front when it is all digits, and its tel: link keeps only "+" and
+                // digits.
+                const contactCard = (msg) => {
+                    if (payloadCardKind(msg) !== 'contact') return null
+                    const raw = msg.raw_data ? getRawData(msg) : null
+                    const data = raw?.contact
+                    const archived = !!data && typeof data === 'object'
+                    const text = (value) => (typeof value === 'string' ? value.trim() : '')
+                    const name = archived ? [text(data.first_name), text(data.last_name)].filter(Boolean).join(' ') : ''
+                    const stored = archived ? text(data.phone_number) : ''
+                    const phone = /^\d+$/.test(stored) ? `+${stored}` : stored
+                    const dialled = phone.replace(/[^+\d]/g, '')
+                    const tel = /\d/.test(dialled) ? `tel:${dialled}` : null
+                    const title = name || phone || 'Contact'
+                    let line = ''
+                    if (!archived) line = 'Details not archived'
+                    else if (!phone) line = 'Unknown number'
+                    else if (name) line = phone
+                    const initials = name ? name.split(/\s+/).map(part => part[0]).join('').substring(0, 2).toUpperCase() : '?'
+                    const userId = archived && typeof data.user_id === 'number' && data.user_id > 0 ? data.user_id : 0
+                    const seed = userId || [...(name || phone)].reduce((sum, ch) => sum + ch.charCodeAt(0), 0)
+                    return { archived, title, line, phone, tel, initials, fill: PEER_COLORS[Math.abs(seed) % PEER_COLORS.length] }
                 }
 
                 const getLinkPreview = (msg) => {
@@ -11378,6 +11585,9 @@
                     getForwardName,
                     getForwardMeta,
                     getExtendedMedia,
+                    locationCard,
+                    contactCard,
+                    isMetadataOnlyMedia,
                     showSenderName,
                     showDateSeparator,
                     // Album support
