@@ -406,8 +406,10 @@ class UserContext:
     allowed_chat_ids: set[int] | None = None
     no_download: bool = False
     allowed_profile_ids: list[str] | None = None
-    # Set when single sign-on granted master through OIDC_ADMIN_GROUPS: the groups that did.
+    # Set when single sign-on granted master through OIDC_ADMIN_GROUPS: the groups that did,
+    # and when that single sign-on happened (an account hand-off carries both).
     oidc_admin_groups: frozenset[str] | None = None
+    oidc_signed_in_at: float | None = None
 
 
 @dataclass
@@ -426,6 +428,11 @@ class SessionData:
     # column for it): a row reloaded after a restart has none, so a master
     # session backed by nothing but a group is ended and its holder signs in again.
     oidc_admin_groups: frozenset[str] | None = None
+    # When the single sign-on that granted the group happened, for a session an
+    # account hand-off opened; None means this session's own created_at. The
+    # OIDC_GROUP_SESSION_HOURS limit counts from it, so switching archives never
+    # extends a group-granted master session.
+    oidc_signed_in_at: float | None = None
 
 
 _sessions: dict[str, SessionData] = {}
@@ -483,6 +490,7 @@ async def _create_session(
     source_token_id: int | None = None,
     allowed_profile_ids: list[str] | None = None,
     oidc_admin_groups: frozenset[str] | None = None,
+    oidc_signed_in_at: float | None = None,
 ) -> str:
     """Create a new session, evicting oldest if user exceeds max sessions."""
     user_sessions = [(k, v) for k, v in _sessions.items() if v.username == username]
@@ -508,6 +516,7 @@ async def _create_session(
         created_at=now,
         last_accessed=now,
         oidc_admin_groups=oidc_admin_groups,
+        oidc_signed_in_at=oidc_signed_in_at,
     )
 
     if db:
@@ -670,17 +679,23 @@ async def _revalidate_all_cached_sessions() -> None:
         logger.info(f"Dropped {len(gone)} cached sessions whose database rows are gone")
 
 
+def group_signed_in_at(session: SessionData) -> float:
+    """When the single sign-on behind a group-granted master session happened."""
+    return session.oidc_signed_in_at if session.oidc_signed_in_at is not None else session.created_at
+
+
 def _group_master_backed(session: SessionData) -> bool:
     """Whether a master session granted by an admin group may go on.
 
     Only while a group that granted it is still in OIDC_ADMIN_GROUPS, and for
-    at most OIDC_GROUP_SESSION_HOURS: the provider is not asked again, so the
+    at most OIDC_GROUP_SESSION_HOURS from the single sign-on that granted it
+    (also across account hand-offs): the provider is not asked again, so the
     limit is how long an admin removed from the group keeps master.
     """
     cfg = OIDC_CONFIG
     if cfg is None or not session.oidc_admin_groups or not (session.oidc_admin_groups & cfg.admin_groups):
         return False
-    return time.time() - session.created_at <= cfg.group_session_seconds
+    return time.time() - group_signed_in_at(session) <= cfg.group_session_seconds
 
 
 def _is_configured_master(username: str) -> bool:
@@ -854,6 +869,8 @@ async def require_auth(
         allowed_chat_ids=session.allowed_chat_ids,
         allowed_profile_ids=session.allowed_profile_ids,
         no_download=session.no_download,
+        oidc_admin_groups=session.oidc_admin_groups,
+        oidc_signed_in_at=group_signed_in_at(session) if session.oidc_admin_groups is not None else None,
     )
 
 

@@ -258,8 +258,17 @@ async def oidc_callback(
         samesite="lax",
         max_age=max_age,
     )
-    # Marks this browser's session as single sign-on, so logout knows to end
-    # the provider's session too. It carries nothing secret.
+    set_session_marker(response, secure, max_age)
+    response.delete_cookie(STATE_COOKIE_NAME, path=_STATE_COOKIE_PATH)
+    await _audit(user.username, user.role, "login_success", client_ip, user_agent)
+    return response
+
+
+def set_session_marker(response, secure: bool, max_age: int) -> None:
+    """Mark this browser's session as single sign-on, so logout ends the provider's session too.
+
+    The marker carries nothing secret and lives as long as the session cookie.
+    """
     response.set_cookie(
         key=OIDC_SESSION_COOKIE_NAME,
         value="1",
@@ -269,9 +278,6 @@ async def oidc_callback(
         max_age=max_age,
         path=_SESSION_MARKER_PATH,
     )
-    response.delete_cookie(STATE_COOKIE_NAME, path=_STATE_COOKIE_PATH)
-    await _audit(user.username, user.role, "login_success", client_ip, user_agent)
-    return response
 
 
 def clear_session_marker(response) -> None:

@@ -17,6 +17,15 @@ A hand-off lets the archive you are signed in to vouch for you to another one:
    expiry and target (``VIEWER_ACCOUNT_KEY``) match and it was not used before,
    then opens a session with exactly the carried role and scope, never more.
 
+A master session granted by an identity-provider group (OIDC_ADMIN_GROUPS)
+also carries its granting groups and the time of the single sign-on behind it.
+The target keeps it a group-granted master session only when OIDC is
+configured there and one of those groups is in its own OIDC_ADMIN_GROUPS; the
+OIDC_GROUP_SESSION_HOURS limit still counts from the original sign-in, so
+switching never extends it, and the session is judged like any other
+group-granted one. Otherwise the session opens exactly as it always did (and
+is ended there like any master session the target's config does not back).
+
 Unset ``VIEWER_HANDOFF_SECRET`` or ``VIEWER_ACCOUNT_KEY`` disables the feature.
 """
 
@@ -34,6 +43,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from . import dependencies as deps
+from . import routes_oidc
 from .dependencies import (
     AUTH_COOKIE_NAME,
     AUTH_SESSION_SECONDS,
@@ -72,7 +82,11 @@ def _signature(secret: str, body: str) -> str:
 
 
 def mint_ticket(secret: str, claims: dict, now: float | None = None) -> str:
-    """Signed, expiring, single-use ticket for ``claims`` (username, role, scope, account)."""
+    """Signed, expiring, single-use ticket for ``claims`` (username, role, scope, account).
+
+    A group-granted master adds ``oidc_admin_groups`` (sorted list) and
+    ``oidc_signed_in_at`` (epoch seconds), both inside the signature.
+    """
     payload = {**claims, "exp": int((now or time.time()) + HANDOFF_TTL_SECONDS), "nonce": secrets.token_urlsafe(16)}
     body = _b64(json.dumps(payload, separators=(",", ":")).encode())
     return f"{body}.{_signature(secret, body)}"
@@ -99,6 +113,8 @@ def verify_ticket(secret: str, ticket: str, account_key: str, now: float | None 
     profiles = claims.get("allowed_profile_ids")
     if profiles is not None and not (isinstance(profiles, list) and all(isinstance(p, str) for p in profiles)):
         return None
+    if not _valid_group_grant(claims):
+        return None
     nonce = claims.get("nonce")
     for used, expiry in list(_used_nonces.items()):
         if expiry < now:
@@ -107,6 +123,50 @@ def verify_ticket(secret: str, ticket: str, account_key: str, now: float | None 
         return None
     _used_nonces[nonce] = claims["exp"]
     return claims
+
+
+def _valid_group_grant(claims: dict) -> bool:
+    """Whether the optional group-grant claims are absent together or well formed together.
+
+    A ticket from a viewer that predates them carries neither and is fine.
+    """
+    has_groups, has_time = "oidc_admin_groups" in claims, "oidc_signed_in_at" in claims
+    if not has_groups and not has_time:
+        return True
+    groups, signed_in_at = claims.get("oidc_admin_groups"), claims.get("oidc_signed_in_at")
+    return (
+        has_groups
+        and has_time
+        and claims.get("role") == "master"
+        and isinstance(groups, list)
+        and bool(groups)
+        and all(isinstance(g, str) and g for g in groups)
+        # bool is an int subclass; a float could be NaN or infinite.
+        and isinstance(signed_in_at, int)
+        and not isinstance(signed_in_at, bool)
+        and signed_in_at > 0
+    )
+
+
+def _group_grant(claims: dict, now: float) -> tuple[frozenset[str], float, int] | None:
+    """The groups, original sign-in time and remaining seconds of a group grant this archive backs.
+
+    None unless OIDC is configured here, a carried group is in this archive's
+    own OIDC_ADMIN_GROUPS and the original sign-in is still within this
+    archive's OIDC_GROUP_SESSION_HOURS. Only the groups this archive lists are
+    kept, so a later hand-off from here carries no more than they.
+    """
+    cfg = deps.OIDC_CONFIG
+    carried = claims.get("oidc_admin_groups")
+    if cfg is None or not carried or claims.get("role") != "master":
+        return None
+    groups = frozenset(carried) & cfg.admin_groups
+    # A sign-in time ahead of this clock would stretch the limit, so it counts as now.
+    signed_in_at = min(float(claims["oidc_signed_in_at"]), now)
+    remaining = int(cfg.group_session_seconds - (now - signed_in_at))
+    if not groups or remaining < 1:
+        return None
+    return groups, signed_in_at, remaining
 
 
 def profile_account_key(profile: dict) -> str | None:
@@ -148,15 +208,16 @@ async def issue_handoff(request: Request, user: UserContext = Depends(require_au
             raise HTTPException(status_code=404, detail="Account not found")
         account = requested_account
 
-    ticket = mint_ticket(
-        HANDOFF_SECRET,
-        {
-            "username": user.username,
-            "role": user.role,
-            "allowed_profile_ids": user.allowed_profile_ids,
-            "account": account,
-        },
-    )
+    claims: dict = {
+        "username": user.username,
+        "role": user.role,
+        "allowed_profile_ids": user.allowed_profile_ids,
+        "account": account,
+    }
+    if user.oidc_admin_groups and user.oidc_signed_in_at is not None:
+        claims["oidc_admin_groups"] = sorted(user.oidc_admin_groups)
+        claims["oidc_signed_in_at"] = int(user.oidc_signed_in_at)
+    ticket = mint_ticket(HANDOFF_SECRET, claims)
     if deps.db:
         await deps.db.create_audit_log(
             username=user.username,
@@ -184,18 +245,40 @@ async def accept_handoff(request: Request):
         logger.warning("Rejected an account hand-off ticket")
         raise HTTPException(status_code=401, detail="Invalid or expired hand-off")
 
-    token = await _create_session(
-        claims["username"], claims["role"], None, allowed_profile_ids=claims.get("allowed_profile_ids")
-    )
+    grant = _group_grant(claims, time.time())
+    if grant is None:
+        token = await _create_session(
+            claims["username"], claims["role"], None, allowed_profile_ids=claims.get("allowed_profile_ids")
+        )
+        max_age = AUTH_SESSION_SECONDS
+    else:
+        groups, signed_in_at, remaining = grant
+        token = await _create_session(
+            claims["username"],
+            claims["role"],
+            None,
+            allowed_profile_ids=claims.get("allowed_profile_ids"),
+            oidc_admin_groups=groups,
+            oidc_signed_in_at=signed_in_at,
+        )
+        # The cookie ends with the group limit, counted from the original sign-in.
+        max_age = min(AUTH_SESSION_SECONDS, remaining)
+    secure = _get_secure_cookies(request)
     response = JSONResponse({"success": True, "role": claims["role"], "username": claims["username"]})
     response.set_cookie(
         key=AUTH_COOKIE_NAME,
         value=token,
         httponly=True,
-        secure=_get_secure_cookies(request),
+        secure=secure,
         samesite="lax",
-        max_age=AUTH_SESSION_SECONDS,
+        max_age=max_age,
     )
+    if grant is None:
+        # Not known to be single sign-on here: drop a marker an earlier SSO login
+        # left, or logout would send this user to the provider.
+        routes_oidc.clear_session_marker(response)
+    else:
+        routes_oidc.set_session_marker(response, secure, max_age)
     if deps.db:
         await deps.db.create_audit_log(
             username=claims["username"],
