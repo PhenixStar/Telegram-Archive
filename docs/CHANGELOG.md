@@ -4,6 +4,16 @@ All notable changes to this project are documented here.
 
 For upgrade instructions, see [Upgrading](#upgrading) at the bottom.
 
+## [8.1.1] - 2026-11-26
+
+### Changed
+- **Switching archives keeps a group admin signed in**: the hand-off ticket
+  carries the granting groups and the original sign-in time inside its
+  signature. The target keeps the master session only when it lists one of
+  those groups in its own `OIDC_ADMIN_GROUPS`, and `OIDC_GROUP_SESSION_HOURS`
+  still counts from the original sign-in. Give every archive the same
+  `OIDC_ADMIN_GROUPS`.
+
 ## [8.1.0] - 2026-11-23
 
 ### Added
