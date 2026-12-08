@@ -129,8 +129,10 @@ def test_the_still_url_takes_the_thumbnail_lane():
     _run(
         """
         const msg = { media: { file_path: '/data/media/35258041/5_video.mp4' } };
-        assert.equal(videoStillUrl(msg), '/media/thumb/400/35258041/5_video.mp4');
-        assert.equal(videoStillUrl(msg, 200), '/media/thumb/200/35258041/5_video.mp4');
+        // 320 is the one size the server caches; 200 and 400 are its aliases.
+        assert.equal(videoStillUrl(msg), '/media/thumb/320/35258041/5_video.mp4');
+        assert.equal(getVideoThumbUrl(msg), '/media/thumb/320/35258041/5_video.mp4');
+        assert.equal(videoStillUrl(msg, 800), '/media/thumb/800/35258041/5_video.mp4', 'an explicit size passes through');
         """
     )
 

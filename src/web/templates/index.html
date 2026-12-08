@@ -11943,8 +11943,9 @@
                     return `/media/${folder}/${filename}`
                 }
 
-                // Generate video thumbnail URL via the thumb endpoint (uses ffmpeg first-frame)
-                const getVideoThumbUrl = (msg, size = 400) => {
+                // Generate video thumbnail URL via the thumb endpoint (uses ffmpeg first-frame).
+                // 320 is the server's one cached thumbnail size; 200 and 400 are aliases of it.
+                const getVideoThumbUrl = (msg, size = 320) => {
                     if (!msg.media?.file_path) return ''
                     const parts = msg.media.file_path.split(/[/\\]/)
                     const filename = parts.pop()
@@ -11964,7 +11965,7 @@
                 // as a failed <video> did.
                 const failedVideoStills = ref(new Set())
                 const missingVideoFiles = ref(new Set())
-                const videoStillUrl = (msg, size = 400) => getVideoThumbUrl(msg, size)
+                const videoStillUrl = (msg, size = 320) => getVideoThumbUrl(msg, size)
                 const videoStillFailed = (msg) => failedVideoStills.value.has(getMediaUrl(msg))
                 const videoFileMissing = (msg) => missingVideoFiles.value.has(getMediaUrl(msg))
                 const failVideoStill = async (msg) => {
