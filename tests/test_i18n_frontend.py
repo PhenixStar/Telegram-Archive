@@ -175,6 +175,32 @@ def _constant_labels(html: str) -> set[str]:
     return labels
 
 
+def _login_error_messages(html: str) -> set[str]:
+    """The sign-in errors: set as English text, shown through t(loginError)."""
+    messages = set()
+    for match in re.finditer(r"loginError\.value = ", html):
+        start = match.end()
+        if html[start] == "{":
+            end = _balanced_end(html, start, "{", "}")
+            end = html.index("\n", end)
+        else:
+            end = html.index("\n", start)
+        messages.update(re.findall(r"'([^']+)'", html[start:end]))
+    messages.discard("token")
+    return messages
+
+
+def test_sign_in_errors_are_in_en_json() -> None:
+    html = _html()
+    assert "{{ t(loginError) }}" in html
+    messages = _login_error_messages(html)
+    assert "Invalid username or password" in messages
+    assert "Single sign-on failed." in messages
+    en = _load("en")
+    missing = sorted(message for message in messages if message not in en)
+    assert not missing, f"sign-in errors missing from en.json: {missing}"
+
+
 def test_constant_labels_shown_through_t_are_in_en_json() -> None:
     html = _html()
     for site in (
@@ -321,18 +347,25 @@ def _language_script(
     languages: tuple = ("en-US",),
     language_list_ok: bool = True,
     storage_throws: bool = False,
+    real_vue: bool = False,
 ) -> str:
     """The real language block with stubbed browser objects, then ``body`` in an async IIFE.
 
     ``fetch`` answers ``languages.json`` at once; dictionary requests wait until the test
     calls ``answer(file, ok, data)``, so the order of arrivals is the test's to choose.
+    ``real_vue`` takes ``ref`` and ``computed`` from the vendored Vue instead of stubs.
     """
     rows = json.loads((I18N_ROOT / "languages.json").read_text(encoding="utf-8"))
+    reactivity = (
+        f'const Vue = new Function(require("node:fs").readFileSync({json.dumps(str(VUE_JS))}, "utf8") + ";return Vue")();\n'
+        "const { ref, computed } = Vue;"
+        if real_vue
+        else "const ref = (value) => ({ value });\nconst computed = (fn) => ({ get value() { return fn() } });"
+    )
     prelude = f"""
 "use strict";
 const assert = require("node:assert/strict");
-const ref = (value) => ({{ value }});
-const computed = (fn) => ({{ get value() {{ return fn() }} }});
+{reactivity}
 const STORAGE_THROWS = {json.dumps(storage_throws)};
 const store = new Map({json.dumps([["viewerLocale", stored]] if stored else [])});
 const localStorage = {{
@@ -484,6 +517,35 @@ await tick();
 assert.equal(currentLocale.value, 'zh-hans');
 assert.equal(t('Search'), '搜索');
 """)
+    )
+
+
+def test_a_label_computed_before_the_dictionary_arrives_updates_with_real_vue() -> None:
+    """The page renders in English first; a translated dictionary landing later re-renders.
+
+    i18nData is a plain object and currentLocale the one reactive source, so this runs on
+    Vue's own ref and computed to prove a cached computed picks the new language up.
+    """
+    run_node(
+        _language_script(
+            """
+await tick();
+const label = computed(() => t('Search'));
+const counted = computed(() => t('{count} of {total}', { count: 2, total: 5 }));
+assert.equal(label.value, 'Search');
+assert.equal(counted.value, '2 of 5');
+answer('es.json', true, { Search: 'Buscar', '{count} of {total}': '{count} de {total}' });
+await tick(); await tick();
+assert.equal(currentLocale.value, 'es');
+assert.equal(label.value, 'Buscar', 'the computed re-ran after the dictionary arrived');
+assert.equal(counted.value, '2 de 5');
+const english = setUiLanguage('en');
+await english;
+assert.equal(label.value, 'Search');
+""",
+            languages=("es-ES",),
+            real_vue=True,
+        )
     )
 
 

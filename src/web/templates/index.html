@@ -1534,7 +1534,7 @@
                     </template>
 
                     <p v-if="loginError" class="text-xs text-red-200 rounded-lg p-2.5 text-center" style="background: rgba(239,68,68,0.12); border: 1px solid rgba(239,68,68,0.15);" aria-live="polite">
-                        {{ loginError }}
+                        {{ t(loginError) }}
                     </p>
 
                     <button type="submit" :disabled="loadingAuth"
