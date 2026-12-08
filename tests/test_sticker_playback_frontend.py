@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from frontend_node_harness import ENGLISH_T
 
 INDEX_HTML = Path(__file__).resolve().parents[1] / "src" / "web" / "templates" / "index.html"
 HTML = INDEX_HTML.read_text(encoding="utf-8")
@@ -35,7 +36,7 @@ def _setup_slice(declaration: str) -> str:
 
 def _run(declarations: tuple[str, ...], epilogue: str, prelude: str = "") -> Any:
     """Run the lifted declarations plus ``epilogue`` under node; return its one JSON line."""
-    program = "\n".join([prelude, *(_setup_slice(d) for d in declarations), epilogue]) + "\n"
+    program = "\n".join([prelude, ENGLISH_T, *(_setup_slice(d) for d in declarations), epilogue]) + "\n"
     with tempfile.TemporaryDirectory() as tmp:
         script = Path(tmp) / "helpers.js"
         script.write_text(program, encoding="utf-8")

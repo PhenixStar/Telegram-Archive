@@ -10,7 +10,6 @@ import json
 import re
 
 import pytest
-
 from frontend_node_harness import INDEX_HTML, NODE, block, const_function, run_node
 
 I18N_ROOT = INDEX_HTML.parent.parent / "static" / "i18n"
@@ -125,7 +124,9 @@ def _translation_keys(html: str) -> set[str]:
     for match in re.finditer(r"\bt\(\s*(?:" + literal + r")\s*[,)]", html):
         raw = match.group(1) if match.group(1) is not None else match.group(2)
         keys.add(re.sub(r"\\(.)", r"\1", raw))
-    for match in re.finditer(r"\bplural\([^,()]+(?:\([^()]*\))?[^,()]*,\s*(?:" + literal + r")\s*,\s*(?:" + literal + r")\s*\)", html):
+    for match in re.finditer(
+        r"\bplural\([^,()]+(?:\([^()]*\))?[^,()]*,\s*(?:" + literal + r")\s*,\s*(?:" + literal + r")\s*\)", html
+    ):
         for raw in match.groups():
             if raw is not None:
                 keys.add(re.sub(r"\\(.)", r"\1", raw))
@@ -207,10 +208,11 @@ def test_whole_app_template_compiles() -> None:
     if not NODE:
         pytest.skip("node is required")
     script = (
-        """
+        (
+            """
 "use strict";
 const fs = require("node:fs");
-const html = fs.readFileSync(%s, "utf8");
+const html = fs.readFileSync(__INDEX__, "utf8");
 const ENT = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: "\\u00a0", times: "\\u00d7", middot: "\\u00b7",
   hellip: "\\u2026", mdash: "\\u2014", ndash: "\\u2013", larr: "\\u2190", rarr: "\\u2192", bull: "\\u2022", copy: "\\u00a9" };
 const decode = (v) => v.replace(/&(#x[0-9a-f]+|#\\d+|\\w+);/gi, (m, n) => {
@@ -228,7 +230,7 @@ globalThis.document = { createElement: () => {
   } });
   return el;
 } };
-const Vue = new Function(fs.readFileSync(%s, "utf8") + ";return Vue")();
+const Vue = new Function(fs.readFileSync(__VUE__, "utf8") + ";return Vue")();
 globalThis.Vue = Vue;
 const start = html.indexOf('<div id="app"');
 const open = html.indexOf(">", start) + 1;
@@ -240,7 +242,9 @@ const render = Vue.compile(inner, { onError: (e) => errors.push(e.message) });
 if (errors.length) throw new Error(errors.slice(0, 5).join("\\n"));
 if (typeof render !== "function") throw new Error("no render function");
 """
-        % (json.dumps(str(INDEX_HTML)), json.dumps(str(VUE_JS)))
+        )
+        .replace("__INDEX__", json.dumps(str(INDEX_HTML)))
+        .replace("__VUE__", json.dumps(str(VUE_JS)))
     )
     run_node(script)
 
@@ -248,8 +252,14 @@ if (typeof render !== "function") throw new Error("no render function");
 # --------------------------------------------------------------------------- mechanism (node)
 
 
-def _language_script(body: str, *, stored: str | None = None, languages: tuple = ("en-US",),
-                     language_list_ok: bool = True, storage_throws: bool = False) -> str:
+def _language_script(
+    body: str,
+    *,
+    stored: str | None = None,
+    languages: tuple = ("en-US",),
+    language_list_ok: bool = True,
+    storage_throws: bool = False,
+) -> str:
     """The real language block with stubbed browser objects, then ``body`` in an async IIFE.
 
     ``fetch`` answers ``languages.json`` at once; dictionary requests wait until the test
@@ -296,7 +306,8 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 
 def test_english_reader_needs_no_dictionary() -> None:
-    run_node(_language_script("""
+    run_node(
+        _language_script("""
 await tick();
 assert.deepEqual(requested, ['/static/i18n/languages.json'], 'English fetches no dictionary');
 assert.equal(currentLocale.value, 'en');
@@ -305,11 +316,14 @@ assert.equal(t('Search'), 'Search');
 assert.equal(t('{count} of {total}', { count: 3, total: 9 }), '3 of 9');
 assert.equal(usingSystemLocale.value, true);
 assert.deepEqual(uiLanguages.value.map((row) => row.code), ['en', 'es', 'zh-hans', 'zh-hant']);
-"""))
+""")
+    )
 
 
 def test_browser_language_picks_the_dictionary_and_t_translates() -> None:
-    run_node(_language_script("""
+    run_node(
+        _language_script(
+            """
 await tick();
 assert.equal(currentLocale.value, 'en', 'English until the dictionary arrives');
 answer('es.json', true, { 'No results': 'Sin resultados', '{current} of {total}': '{current} de {total}', 'Bad': 42, 'Null': null });
@@ -327,11 +341,16 @@ assert.equal(t('constructor'), 'constructor', 'an inherited property is not an e
 assert.equal(t('toString'), 'toString');
 assert.equal(t(''), '');
 assert.equal(currentLanguageName.value, 'Español');
-""", languages=("es-MX", "en")))
+""",
+            languages=("es-MX", "en"),
+        )
+    )
 
 
 def test_a_remembered_choice_beats_the_browser() -> None:
-    run_node(_language_script("""
+    run_node(
+        _language_script(
+            """
 await tick();
 assert.ok(requested.includes('/static/i18n/zh-hant.json'));
 assert.equal(usingSystemLocale.value, false);
@@ -339,11 +358,16 @@ answer('zh-hant.json', true, { Search: '搜尋' });
 await tick(); await tick();
 assert.equal(t('Search'), '搜尋');
 assert.equal(document.documentElement.lang, 'zh-hant');
-""", stored="zh-hant", languages=("es-ES",)))
+""",
+            stored="zh-hant",
+            languages=("es-ES",),
+        )
+    )
 
 
 def test_picking_and_resetting_to_the_system_language() -> None:
-    run_node(_language_script("""
+    run_node(
+        _language_script("""
 await tick();
 const picking = setUiLanguage('zh-hans');
 assert.equal(store.get('viewerLocale'), 'zh-hans', 'the choice is remembered at once');
@@ -359,11 +383,13 @@ assert.equal(t('Search'), 'Search');
 await setUiLanguage('fr');
 assert.equal(store.has('viewerLocale'), false, 'an unknown code is ignored');
 assert.equal(currentLocale.value, 'en');
-"""))
+""")
+    )
 
 
 def test_a_late_dictionary_never_overrides_a_newer_choice() -> None:
-    run_node(_language_script("""
+    run_node(
+        _language_script("""
 await tick();
 // Spanish is slow; English is picked meanwhile.
 const slowSpanish = setUiLanguage('es');
@@ -395,11 +421,13 @@ await lateSpanish;
 await tick();
 assert.equal(currentLocale.value, 'zh-hans');
 assert.equal(t('Search'), '搜索');
-"""))
+""")
+    )
 
 
 def test_a_failed_or_malformed_dictionary_leaves_english() -> None:
-    run_node(_language_script("""
+    run_node(
+        _language_script("""
 await tick();
 const failing = setUiLanguage('es');
 answer('es.json', false, null);
@@ -411,27 +439,39 @@ answer('zh-hans.json', true, ['not', 'an', 'object']);
 await malformed;
 assert.equal(currentLocale.value, 'en');
 assert.equal(document.documentElement.lang, 'en');
-"""))
+""")
+    )
 
 
 def test_a_missing_language_list_keeps_english_only() -> None:
-    run_node(_language_script("""
+    run_node(
+        _language_script(
+            """
 await tick();
 assert.deepEqual(uiLanguages.value.map((row) => row.code), ['en']);
 assert.equal(currentLocale.value, 'en');
 assert.deepEqual(requested, ['/static/i18n/languages.json']);
-""", languages=("es-ES",), language_list_ok=False))
+""",
+            languages=("es-ES",),
+            language_list_ok=False,
+        )
+    )
 
 
 def test_blocked_storage_does_not_break_the_language() -> None:
-    run_node(_language_script("""
+    run_node(
+        _language_script(
+            """
 await tick();
 assert.equal(usingSystemLocale.value, true);
 const picking = setUiLanguage('es');
 answer('es.json', true, { Search: 'Buscar' });
 await picking;
 assert.equal(t('Search'), 'Buscar', 'the choice applies for this visit');
-""", storage_throws=True))
+""",
+            storage_throws=True,
+        )
+    )
 
 
 def test_locale_aliases_cover_chinese_regions() -> None:

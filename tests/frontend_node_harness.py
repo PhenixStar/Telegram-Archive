@@ -17,6 +17,14 @@ INDEX_HTML = Path(__file__).resolve().parents[1] / "src" / "web" / "templates" /
 NODE = shutil.which("node")
 
 
+# What the viewer's t() does for an English reader: the key itself, with {name} slots
+# filled from params. Lifted helpers that label things call t(); their preludes add this.
+ENGLISH_T = (
+    "\nconst t = (key, params) => !params ? String(key) : String(key).replace("
+    "/\\{(\\w+)\\}/g, (m, name) => params[name] == null ? m : String(params[name]));\n"
+)
+
+
 def template() -> str:
     return INDEX_HTML.read_text(encoding="utf-8")
 

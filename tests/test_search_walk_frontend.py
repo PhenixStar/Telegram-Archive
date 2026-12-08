@@ -303,7 +303,7 @@ assert.ok(CALLS.includes('clearHeader'), 'a header walk ends with its query');
 
 def test_the_template_wires_the_walk() -> None:
     html = template()
-    assert '<div v-if="hitWalk" role="group" aria-label="Search results"' in html
+    assert '<div v-if="hitWalk" role="group" :aria-label="t(\'Search results\')"' in html
     assert html.count('@click="showHitWalkList"') == 1 and '@click="showHitWalkInChat"' in html
     assert '@click="startGlobalWalk(result)"' in html
     assert '@click="openTagResult(r, i)"' in html

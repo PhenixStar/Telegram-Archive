@@ -16,6 +16,7 @@ import tempfile
 from pathlib import Path
 
 import pytest
+from frontend_node_harness import ENGLISH_T
 
 INDEX_HTML = Path(__file__).resolve().parents[1] / "src" / "web" / "templates" / "index.html"
 HTML = INDEX_HTML.read_text(encoding="utf-8")
@@ -88,7 +89,7 @@ def _between(start: str, end: str) -> str:
 def _run(program: str, *, timeline: bool = False) -> None:
     if not NODE:
         pytest.skip("node is required to run the viewer helpers")
-    source = PRELUDE + _between(HELPERS_START, HELPERS_END)
+    source = PRELUDE + ENGLISH_T + _between(HELPERS_START, HELPERS_END)
     if timeline:
         source += _between(TIMELINE_START, TIMELINE_END)
     source += "\n;(async () => {\n" + program + "\n})().catch(e => { console.error(e); process.exit(1) });"

@@ -7,7 +7,7 @@ bindings and the tablet CSS.
 
 import re
 
-from frontend_node_harness import block, const_function, run_node, template
+from frontend_node_harness import ENGLISH_T, block, const_function, run_node, template
 
 TIMERS = r"""
 // A timer queue the test drives by hand.
@@ -89,6 +89,7 @@ def _menu_script(body: str) -> str:
     return "\n".join(
         [
             MENU_PRELUDE,
+            ENGLISH_T,
             block(html, "// A popover stays inside the window", "// Link context menu delegation"),
             block(html, "// Mobile long-press support (Phase 2)", "const handleMenuKeydown = (e) =>") + ";",
             "(async () => {\n" + body + "\n})().catch(fail).finally(() => process.exit());",

@@ -71,7 +71,8 @@ assert.equal(isDeletedSender(null), false);
 
 def test_templates_show_the_tag_and_expose_the_helpers() -> None:
     html = template()
-    tag = r'class="deleted-account-tag[^"]*" title="Deleted account"><svg[^>]*>.*?</svg><span class="truncate">Deleted account</span></span>'
+    tag = (r'class="deleted-account-tag[^"]*" :title="t\(' + "'Deleted account'" + r'\)"><svg[^>]*>.*?</svg>'
+           r'<span class="truncate">\{\{ t\(' + "'Deleted account'" + r'\) \}\}</span></span>')
     # The chat list row (and the sidebar's chat search results): the tag after the name.
     assert re.search(r'<span v-if="isKeptDeletedAccount\(chat\)" ' + tag, html)
     # A group bubble and a sidebar message hit: the tag beside the sender's name.
