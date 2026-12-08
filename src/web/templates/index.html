@@ -941,6 +941,82 @@
         .ctx-menu-enter {
             animation: ctx-menu-in 0.1s ease-out;
         }
+        /* On a phone the context menu is a bottom sheet: the same items, full
+           width, finger-sized rows, over a dimmed backdrop. */
+        @media (max-width: 767px) {
+            .ctx-menu.is-sheet {
+                left: 0 !important;
+                right: 0;
+                bottom: 0;
+                top: auto !important;
+            }
+            .ctx-menu.is-sheet .ctx-menu-panel {
+                border-radius: 16px 16px 0 0;
+                max-height: 70vh;
+                overflow-y: auto;
+                padding-bottom: calc(6px + env(safe-area-inset-bottom, 0px));
+            }
+            .ctx-menu.is-sheet .ctx-menu-item {
+                min-height: 48px;
+                font-size: 14px;
+            }
+            .ctx-menu-backdrop.is-sheet {
+                background: rgb(0 0 0 / 0.35);
+            }
+        }
+        /* Lightbox zoom controls: top left, clear of the close and download buttons. */
+        .lightbox-zoom-control {
+            position: absolute;
+            left: max(12px, env(safe-area-inset-left, 0px));
+            top: max(16px, env(safe-area-inset-top, 0px));
+            z-index: 60;
+            display: flex;
+            align-items: center;
+            gap: 2px;
+            padding: 3px;
+            border-radius: 999px;
+            background: rgb(0 0 0 / 0.42);
+        }
+        .lightbox-zoom-control button {
+            min-width: 40px;
+            height: 36px;
+            padding: 0 10px;
+            border-radius: 999px;
+            color: #fff;
+            font-size: 13px;
+            font-weight: 600;
+            line-height: 36px;
+        }
+        .lightbox-zoom-control button:hover,
+        .lightbox-zoom-control button:focus-visible {
+            background: rgb(255 255 255 / 0.18);
+            outline: none;
+        }
+        /* Tablets (768-1023px): the chat list and the chat sit side by side, and
+           the right dock lies over the chat instead of taking a third column.
+           Desktop keeps the dock as a column beside a compact sidebar rail. */
+        .dock-scrim { display: none; }
+        @media (min-width: 768px) and (max-width: 1023px) {
+            /* Beside the 48px tool strip, which stays reachable on the right edge. */
+            .right-dock {
+                position: fixed;
+                inset: 0 48px 0 auto;
+                z-index: 40;
+                width: min(380px, 46vw) !important;
+                min-width: 0 !important;
+                box-shadow: -8px 0 24px rgb(0 0 0 / 0.18);
+            }
+        }
+        /* The scrim is for touch: a tap beside the overlay closes it. */
+        @media (min-width: 768px) and (max-width: 1023px) and (pointer: coarse) {
+            .dock-scrim {
+                display: block;
+                position: fixed;
+                inset: 0 48px 0 0;
+                z-index: 39;
+                background: rgb(0 0 0 / 0.28);
+            }
+        }
         @keyframes ctx-menu-in {
             from { opacity: 0; transform: scale(0.95); }
             to { opacity: 1; transform: scale(1); }
@@ -1895,7 +1971,7 @@
                     </template>
                 </div>
                 <!-- Sidebar Resize Handle (desktop only) — absolutely positioned at right edge -->
-                <div class="sidebar-resize-handle hidden md:block"
+                <div class="sidebar-resize-handle hidden lg:block"
                     :class="{ active: sidebarResizing }"
                     v-show="!sidebarFocusCompact"
                     @mousedown.prevent="startSidebarResize"></div>
@@ -2473,9 +2549,9 @@
                                     :class="[getBubbleGroupClass(msg, index), msg.is_deleted ? 'is-deleted' : '', initialLoadDone ? 'msg-appear' : '']"
                                     :style="[getSenderStyle(msg), {'--bubble-bg': getMessageBackground(msg)},
                                         getMessageHighlight(msg) ? { borderLeft: '3px solid ' + getMessageHighlight(msg), background: getMessageHighlight(msg) + '15' } : {}]"
-                                    @contextmenu.prevent="openContextMenu($event, 'message', msg)"
+                                    @contextmenu="onMessageContextMenu($event, msg)"
                                     @touchstart="startLongPress($event, 'message', msg)"
-                                    @touchend="cancelLongPress" @touchmove="cancelLongPress">
+                                    @touchend="cancelLongPress" @touchmove="moveLongPress">
                                     <!-- Permalink icon (hover) -->
                                     <button @click.stop="copyPermalink(msg)"
                                         class="absolute top-1 right-1 opacity-0 group-hover:opacity-60 hover:!opacity-100 transition-opacity p-1 rounded text-[10px]"
@@ -2516,7 +2592,7 @@
                                     </div>
 
                                     <!-- Reply Context -->
-                                    <div v-if="msg.reply_to_msg_id" @click="scrollToMessage(msg.reply_to_msg_id)"
+                                    <div v-if="msg.reply_to_msg_id" @click="jumpToReply(msg.reply_to_msg_id)"
                                         class="border-l-2 pl-2 mb-2 text-xs bg-black/20 rounded p-2 cursor-pointer hover:bg-black/30 transition-colors"
                                         style="border-color: var(--tg-accent);">
                                         <div class="font-semibold mb-0.5" style="color: var(--tg-accent);">Reply to</div>
@@ -2696,7 +2772,7 @@
                                                         @click="openMedia(albumMsg)"
                                                         @contextmenu.prevent.stop="openContextMenu($event, 'image-in-message', albumMsg)"
                                                         @touchstart="startLongPress($event, 'image-in-message', albumMsg)"
-                                                        @touchend="cancelLongPress" @touchmove="cancelLongPress">
+                                                        @touchend="cancelLongPress" @touchmove="moveLongPress">
                                                         <img v-if="albumMsg.media?.type === 'photo'" 
                                                             :src="getMediaUrl(albumMsg)"
                                                             loading="lazy"
@@ -2738,7 +2814,7 @@
                                         <div v-else-if="msg.media?.type === 'photo' && !msg.raw_data?.grouped_id" class="img-blur-up rounded-lg max-h-64 max-w-full inline-block cursor-pointer" @click="openMedia(msg)"
                                             @contextmenu.prevent.stop="openContextMenu($event, 'image-in-message', msg)"
                                             @touchstart="startLongPress($event, 'image-in-message', msg)"
-                                            @touchend="cancelLongPress" @touchmove="cancelLongPress">
+                                            @touchend="cancelLongPress" @touchmove="moveLongPress">
                                             <img :src="getMediaUrl(msg)"
                                                 loading="lazy"
                                                 class="rounded-lg max-h-64 max-w-full object-cover hover:opacity-90 transition"
@@ -2762,7 +2838,7 @@
                                             class="w-full min-w-[250px] max-w-sm p-3 rounded-xl"
                                             @contextmenu.prevent.stop="openContextMenu($event, 'voice-note', msg)"
                                             @touchstart="startLongPress($event, 'voice-note', msg)"
-                                            @touchend="cancelLongPress" @touchmove="cancelLongPress">
+                                            @touchend="cancelLongPress" @touchmove="moveLongPress">
                                             <div class="flex items-center gap-3">
                                                 <button @click="toggleVoicePlay($event, msg)"
                                                     class="w-10 h-10 rounded-full flex items-center justify-center shrink-0 transition-colors"
@@ -2865,7 +2941,7 @@
                                         <div v-else-if="msg.media?.type === 'animation'" class="inline-block"
                                             @contextmenu.prevent.stop="openContextMenu($event, 'image-in-message', msg)"
                                             @touchstart="startLongPress($event, 'image-in-message', msg)"
-                                            @touchend="cancelLongPress" @touchmove="cancelLongPress">
+                                            @touchend="cancelLongPress" @touchmove="moveLongPress">
                                             <video :data-src="getMediaUrl(msg)"
                                                 class="rounded-lg max-h-64 w-auto max-w-full gif-video" loop muted
                                                 playsinline @click="openMedia(msg)">
@@ -2878,7 +2954,7 @@
                                             @click="openMedia(msg)"
                                             @contextmenu.prevent.stop="openContextMenu($event, 'image-in-message', msg)"
                                             @touchstart="startLongPress($event, 'image-in-message', msg)"
-                                            @touchend="cancelLongPress" @touchmove="cancelLongPress">
+                                            @touchend="cancelLongPress" @touchmove="moveLongPress">
                                             <!-- The clip's still, never a <video> (videoStillUrl): a
                                                  <video> is free to ask for its file as soon as it is drawn,
                                                  and over HTTP/1.1 a browser allows about six connections to
@@ -2918,7 +2994,7 @@
                                             class="space-y-1"
                                             @contextmenu.prevent.stop="openContextMenu($event, 'image-in-message', msg)"
                                             @touchstart="startLongPress($event, 'image-in-message', msg)"
-                                            @touchend="cancelLongPress" @touchmove="cancelLongPress">
+                                            @touchend="cancelLongPress" @touchmove="moveLongPress">
                                             <img :src="getMediaUrl(msg)"
                                                 loading="lazy"
                                                 class="rounded-lg max-h-48 max-w-full object-cover cursor-pointer hover:opacity-90 transition"
@@ -3190,8 +3266,9 @@
             </div>
 
             <!-- Right Dock: Context Canvas (expandable panel) -->
+            <div v-if="rightDockOpen && selectedChat" class="dock-scrim" aria-hidden="true" @click="rightDockOpen = false"></div>
             <transition name="ai-panel">
-            <div v-if="rightDockOpen && selectedChat" class="flex flex-col shrink-0 border-l overflow-hidden"
+            <div v-if="rightDockOpen && selectedChat" class="right-dock flex flex-col shrink-0 border-l overflow-hidden"
                 style="background: var(--tg-bg); border-color: var(--tg-border); width: 380px; min-width: 320px; max-width: 480px;">
 
                 <!-- === TIMELINE MODE === -->
@@ -3957,9 +4034,17 @@
             
             <!-- Image -->
             <img v-if="lightboxMedia && isLightboxImage(lightboxMedia)"
+                ref="lightboxImage"
                 :src="getMediaUrl(lightboxMedia)"
                 class="max-h-[90vh] max-w-[90vw] object-contain"
-                @click.stop
+                :style="lightboxImageStyle"
+                draggable="false" @dragstart.prevent
+                @click.stop @dblclick.prevent="toggleLightboxZoom"
+                @wheel.prevent="onLightboxWheel"
+                @pointerdown="onLightboxPointerDown"
+                @pointermove="onLightboxPointerMove"
+                @pointerup="onLightboxPointerUp"
+                @pointercancel="onLightboxPointerCancel"
                 @contextmenu.prevent="openContextMenu($event, 'lightbox', lightboxMedia)">
 
             <!-- Video -->
@@ -3971,6 +4056,13 @@
                 @contextmenu.prevent="openContextMenu($event, 'lightbox', lightboxMedia)">
             </video>
             
+            <!-- Zoom controls (pictures only: a video keeps its own controls). -->
+            <div v-if="lightboxCanZoom" class="lightbox-zoom-control" role="group" aria-label="Zoom">
+                <button type="button" @click.stop="lightboxZoomOut" aria-label="Zoom out" title="Zoom out">−</button>
+                <button type="button" @click.stop="resetLightboxZoom" :aria-label="'Reset zoom, ' + lightboxZoomLabel">{{ lightboxZoomLabel }}</button>
+                <button type="button" @click.stop="lightboxZoomIn" aria-label="Zoom in" title="Zoom in">+</button>
+            </div>
+
             <!-- Media Info -->
             <div v-if="lightboxMedia" class="absolute bottom-4 left-1/2 -translate-x-1/2 text-white/70 text-sm bg-black/50 px-4 py-2 rounded-full">
                 {{ formatDateFull(lightboxMedia.date) }} {{ formatTime(lightboxMedia.date) }}
@@ -3982,8 +4074,13 @@
 
         <!-- Admin Panel removed — consolidated into Unified Settings Modal -->
         <!-- Context Menu -->
-        <div v-if="contextMenu.visible" class="fixed z-[9999]" :style="{ left: contextMenu.x + 'px', top: contextMenu.y + 'px' }" @keydown="handleMenuKeydown" role="menu" aria-label="Context menu">
-            <div class="ctx-menu-enter rounded-lg shadow-2xl py-1 min-w-[180px] border" style="background: var(--tg-sidebar); border-color: var(--tg-border);">
+        <div v-if="contextMenu.visible" ref="contextMenuEl" class="ctx-menu fixed z-[9999]" :class="{ 'is-sheet': contextMenu.sheet }"
+            :style="contextMenuStyle" @keydown="handleMenuKeydown" role="menu" aria-label="Context menu">
+            <div class="ctx-menu-panel ctx-menu-enter rounded-lg shadow-2xl py-1 min-w-[180px] border" style="background: var(--tg-sidebar); border-color: var(--tg-border);">
+                <div v-if="contextMenu.title" class="px-3 pt-1.5 pb-2 mb-1 border-b" style="border-color: var(--tg-border);">
+                    <span class="block text-xs font-semibold truncate" style="color: var(--tg-text);">{{ contextMenu.title }}</span>
+                    <span v-if="contextMenu.subtitle" class="block text-[11px]" style="color: var(--tg-muted);">{{ contextMenu.subtitle }}</span>
+                </div>
                 <template v-for="(item, i) in contextMenu.items" :key="i">
                     <hr v-if="item.separator" class="my-1" style="border-color: var(--tg-border);">
                     <button v-else @click="item.action(); closeContextMenu()"
@@ -3996,7 +4093,8 @@
             </div>
         </div>
         <!-- Context menu backdrop (click outside to close) -->
-        <div v-if="contextMenu.visible" @click="closeContextMenu" @contextmenu.prevent="closeContextMenu" class="fixed inset-0 z-[9998]"></div>
+        <div v-if="contextMenu.visible" @click="closeContextMenu" @pointerdown="letPressThroughContextMenuBackdrop"
+            @contextmenu.prevent="closeContextMenu" class="ctx-menu-backdrop fixed inset-0 z-[9998]" :class="{ 'is-sheet': contextMenu.sheet }"></div>
 
         <!-- Toast Notification -->
         <div v-if="toast.visible" role="status" aria-live="polite" aria-atomic="true"
@@ -5415,8 +5513,12 @@
                 const rightDockMode = ref('media') // 'timeline' | 'media' | 'ai'
                 const aiMessagesByChatId = Vue.reactive({})
                 const windowWidth = ref(typeof window !== 'undefined' ? window.innerWidth : 1200)
+                // From 768 to 1023 px the dock lies over the chat (CSS .right-dock), so
+                // the sidebar keeps its width; from 1024 px the dock is a column and the
+                // sidebar folds to a rail.
+                const isTabletWidth = computed(() => windowWidth.value >= 768 && windowWidth.value < 1024)
                 const sidebarFocusCompact = computed(() =>
-                    windowWidth.value >= 768 && !!selectedChat.value && rightDockOpen.value
+                    windowWidth.value >= 1024 && !!selectedChat.value && rightDockOpen.value
                 )
                 // Profile panel (Phase 6)
                 const showProfilePanel = ref(false)
@@ -6267,7 +6369,11 @@
                 })()
 
                 // Context menu
-                const contextMenu = Vue.reactive({ visible: false, x: 0, y: 0, items: [], target: null })
+                // x/y: where it was asked for; width/height: its measured size once drawn;
+                // sheet: a phone's bottom sheet; title/subtitle: a message menu's head.
+                const contextMenu = Vue.reactive({ visible: false, x: 0, y: 0, items: [], target: null,
+                    sheet: false, width: 0, height: 0, title: '', subtitle: '', layout: 0 })
+                const contextMenuEl = ref(null)
                 // Multi-account: one hostname fronts several archive instances and the
                 // reverse proxy routes by the `tg_account` cookie (set from ?account=).
                 // Copied links carry the account so they open on the same archive.
@@ -6287,31 +6393,101 @@
                         showToast(msg || 'Copied!')
                     } catch { showToast('Copy failed', 'error') }
                 }
-                const positionMenu = (e) => {
-                    const menuW = 200, menuH = 250
-                    contextMenu.x = Math.min(e.clientX, window.innerWidth - menuW)
-                    contextMenu.y = Math.min(e.clientY, window.innerHeight - menuH)
+                // A popover stays inside the window: its measured size, once drawn,
+                // decides how far it moves in from the edges. A sheet sits at the bottom.
+                const contextMenuStyle = computed(() => {
+                    // Reactive reads, so a resize recomputes it: the window width and
+                    // the measure's tick (a height-only resize changes no width).
+                    void windowWidth.value
+                    void contextMenu.layout
+                    if (contextMenu.sheet) return {}
+                    const width = contextMenu.width || 200
+                    const height = contextMenu.height || 250
+                    return {
+                        left: Math.max(8, Math.min(contextMenu.x, window.innerWidth - width - 8)) + 'px',
+                        top: Math.max(8, Math.min(contextMenu.y, window.innerHeight - height - 8)) + 'px',
+                    }
+                })
+                // Measured again once drawn and on every resize (the window moves the edges).
+                const measureContextMenu = () => {
+                    const el = contextMenuEl.value
+                    if (!el || !contextMenu.visible || contextMenu.sheet) return
+                    contextMenu.width = el.offsetWidth
+                    contextMenu.height = el.offsetHeight
+                    contextMenu.layout++
                 }
+                window.addEventListener('resize', measureContextMenu)
                 const closeContextMenu = () => {
                     if (!contextMenu.visible) return
                     contextMenu.visible = false
                     document.removeEventListener('scroll', closeContextMenu, true)
                 }
+                // Whether the reader has selected text inside this element: then the
+                // browser's own menu (copy the selection) is the one they want.
+                const hasTextSelectedIn = (el) => {
+                    const selection = window.getSelection?.()
+                    if (!el || !selection || selection.isCollapsed || !selection.toString().trim()) return false
+                    return !!selection.containsNode?.(el, true)
+                }
+                // Go to the message a reply quotes: on the page, or loaded around it.
+                // A forum topic's window cannot be rebuilt from here, so it says so.
+                const jumpToReply = async (msgId) => {
+                    if (await scrollToMessage(msgId)) return
+                    const chat = selectedChat.value
+                    if (!chat) return
+                    if (chat.is_forum || (currentNav.value.type === 'chat' && currentNav.value.topicId)) {
+                        showToast('That message is not loaded in this topic')
+                        return
+                    }
+                    selectChat(chat, { targetMsgId: msgId })
+                }
+                // The actions of one message, in the order the menu shows them.
+                const messageMenuItems = (data) => {
+                    const items = []
+                    if (data.text) items.push({ label: 'Copy Text', icon: 'fa-copy', action: () => copyToClipboard(data.text) })
+                    items.push({ label: 'Copy Link', icon: 'fa-link', action: () => {
+                        const url = withAccount(`${window.location.origin}/chat/${data.chat_id}?msg=${data.id}`)
+                        copyToClipboard(url)
+                    }})
+                    if (data.reply_to_msg_id) items.push({ label: 'Jump to Reply', icon: 'fa-reply', action: () => { closeContextMenu(); jumpToReply(data.reply_to_msg_id) }})
+                    if (data.media?.file_path) {
+                        items.push({ label: 'Open Media', icon: 'fa-image', action: () => { closeContextMenu(); openMedia(data) }})
+                        if (!noDownload.value) items.push({ label: 'Download', icon: 'fa-download', action: () => { window.open(getMediaUrl(data) + '?download=1', '_blank') }})
+                    }
+                    if (editedCount(data) > 0) items.push({ label: 'Edit History', icon: 'fa-history', action: () => {
+                        closeContextMenu()
+                        if (!isVersionsPanelOpenFor(data)) toggleMessageVersions(data)
+                    }})
+                    return items
+                }
+                // A right-click on a message. Selected text and Shift keep the browser's menu.
+                const onMessageContextMenu = (e, msg) => {
+                    if (e.shiftKey || hasTextSelectedIn(e.currentTarget)) return
+                    e.preventDefault()
+                    openContextMenu(e, 'message', msg)
+                }
+                // A right press (or any press but a plain primary one) beside the menu
+                // closes it and reaches what lies under it: another message opens its
+                // own menu. The backdrop stops taking the pointer at once, so the
+                // contextmenu that follows lands there. A plain click only closes.
+                const letPressThroughContextMenuBackdrop = (event) => {
+                    if (event.button === 0 && !event.ctrlKey) return
+                    event.currentTarget.style.pointerEvents = 'none'
+                    closeContextMenu()
+                }
                 const openContextMenu = (e, type, data) => {
                     if (e.shiftKey) return // allow browser default with Shift+right-click
+                    // The contextmenu a long press fires after its own timer opened the
+                    // menu is not a second menu.
+                    if (contextMenu.visible && Date.now() < contextMenuLongPressUntil) return
                     closeContextMenu()
-                    const items = []
+                    let items = []
+                    let title = ''
+                    let subtitle = ''
                     if (type === 'message') {
-                        if (data.text) items.push({ label: 'Copy Text', icon: 'fa-copy', action: () => copyToClipboard(data.text) })
-                        items.push({ label: 'Copy Link', icon: 'fa-link', action: () => {
-                            const url = withAccount(`${window.location.origin}/chat/${data.chat_id}?msg=${data.id}`)
-                            copyToClipboard(url)
-                        }})
-                        if (data.reply_to_msg_id) items.push({ label: 'Jump to Reply', icon: 'fa-reply', action: () => { closeContextMenu(); scrollToMessage(data.reply_to_msg_id) }})
-                        if (data.media?.file_path) {
-                            items.push({ label: 'Open Media', icon: 'fa-image', action: () => { closeContextMenu(); openMedia(data) }})
-                            if (!noDownload.value) items.push({ label: 'Download', icon: 'fa-download', action: () => { window.open(getMediaUrl(data) + '?download=1', '_blank') }})
-                        }
+                        items = messageMenuItems(data)
+                        title = getSenderName(data) || 'Message'
+                        subtitle = data.date ? `${formatDateFull(data.date)} ${formatTime(data.date)}` : ''
                     } else if (type === 'sender') {
                         // Phase 2: Sender context menu (on sender name/avatar)
                         const name = data.first_name || data.sender_name || 'User'
@@ -6379,10 +6555,17 @@
                     if (!items.length) return
                     contextMenu.items = items
                     contextMenu.target = data
-                    positionMenu(e)
+                    contextMenu.title = title
+                    contextMenu.subtitle = subtitle
+                    contextMenu.x = e.clientX || 0
+                    contextMenu.y = e.clientY || 0
+                    contextMenu.width = 0
+                    contextMenu.height = 0
+                    contextMenu.sheet = windowWidth.value < 768
                     contextMenu.visible = true
                     document.addEventListener('scroll', closeContextMenu, true)
                     nextTick(() => {
+                        measureContextMenu()
                         const first = document.querySelector('.ctx-menu-item')
                         if (first) first.focus()
                     })
@@ -6399,20 +6582,64 @@
                     // If not a link, let the event bubble up to the message bubble's contextmenu handler
                 }
 
-                // Mobile long-press support (Phase 2)
+                // Mobile long-press support (Phase 2). A hold of 500 ms opens the menu;
+                // a finger that moves more than 10 px is a scroll, not a hold.
                 let longPressTimer = null
-                const startLongPress = (e, type, data) => {
-                    longPressTimer = setTimeout(() => {
-                        if (navigator.vibrate) navigator.vibrate(50)
-                        const touch = e.touches[0]
-                        const fakeEvent = { clientX: touch.clientX, clientY: touch.clientY, shiftKey: false }
-                        openContextMenu(fakeEvent, type, data)
-                    }, 500)
-                }
+                let longPressStart = null
+                // Until then, a contextmenu is the one the hold itself fires.
+                let contextMenuLongPressUntil = 0
+                // Until then, a click is the finger lifting off the menu it opened.
+                let contextMenuSuppressClickUntil = 0
                 const cancelLongPress = () => {
                     clearTimeout(longPressTimer)
                     longPressTimer = null
+                    longPressStart = null
                 }
+                // The finger that held the row lifts over the menu: the click that
+                // follows within 400 ms belongs to the hold, not to a menu item.
+                const endLongPressMenuGesture = (event) => {
+                    document.removeEventListener('touchend', endLongPressMenuGesture, true)
+                    document.removeEventListener('touchcancel', endLongPressMenuGesture, true)
+                    if (event.type === 'touchend') contextMenuSuppressClickUntil = Date.now() + 400
+                }
+                document.addEventListener('click', (event) => {
+                    if (Date.now() >= contextMenuSuppressClickUntil) return
+                    contextMenuSuppressClickUntil = 0
+                    event.preventDefault()
+                    event.stopPropagation()
+                }, true)
+                const startLongPress = (e, type, data) => {
+                    cancelLongPress()
+                    const touch = e.touches?.[0]
+                    if (!touch || e.touches.length !== 1) return
+                    longPressStart = { x: touch.clientX, y: touch.clientY, target: e.currentTarget }
+                    longPressTimer = setTimeout(() => {
+                        longPressTimer = null
+                        const start = longPressStart
+                        longPressStart = null
+                        // The hold turned into a text selection: the system's handles own it.
+                        if (!start || hasTextSelectedIn(start.target)) return
+                        if (navigator.vibrate) navigator.vibrate(50)
+                        contextMenuLongPressUntil = Date.now() + 1000
+                        document.addEventListener('touchend', endLongPressMenuGesture, true)
+                        document.addEventListener('touchcancel', endLongPressMenuGesture, true)
+                        openContextMenu({ clientX: start.x, clientY: start.y, shiftKey: false }, type, data)
+                    }, 500)
+                }
+                const moveLongPress = (e) => {
+                    if (!longPressStart) return
+                    const touch = e.touches?.[0]
+                    if (!touch || Math.abs(touch.clientX - longPressStart.x) > 10 ||
+                        Math.abs(touch.clientY - longPressStart.y) > 10) {
+                        cancelLongPress()
+                    }
+                }
+                // A sheet turned into a popover, or the other way, would sit off screen:
+                // crossing the phone width closes the menu and drops a pending hold.
+                window.matchMedia?.('(max-width: 767px)')?.addEventListener?.('change', () => {
+                    cancelLongPress()
+                    closeContextMenu()
+                })
                 const handleMenuKeydown = (e) => {
                     const items = document.querySelectorAll('.ctx-menu-item')
                     const idx = Array.from(items).indexOf(document.activeElement)
@@ -9586,7 +9813,10 @@
                 const COMPACT_RAIL_WIDTH = 64
                 const applySidebarWidth = () => {
                     if (sidebarRef.value && window.innerWidth >= 768) {
-                        if (sidebarFocusCompact.value) {
+                        if (isTabletWidth.value) {
+                            // A tablet's list has one width for the screen, not the saved one.
+                            sidebarRef.value.style.width = 'clamp(280px, 36vw, 340px)'
+                        } else if (sidebarFocusCompact.value) {
                             sidebarRef.value.style.width = COMPACT_RAIL_WIDTH + 'px'
                         } else {
                             sidebarRef.value.style.width = sidebarWidth.value + 'px'
@@ -9595,6 +9825,12 @@
                 }
                 // Watch dock open/close to trigger sidebar compact
                 watch(rightDockOpen, () => { nextTick(applySidebarWidth) })
+                // The context menu acts on the open chat, so it never outlives it, and
+                // neither does a hold still waiting to open it.
+                watch(() => selectedChat.value?.id, () => {
+                    cancelLongPress()
+                    closeContextMenu()
+                })
                 const startSidebarResize = (e) => {
                     sidebarResizing.value = true
                     const startX = e.clientX
@@ -11854,6 +12090,104 @@
                     lightboxMedia.value = null
                 }
                 
+                // ---- Lightbox zoom -------------------------------------------------
+                // Pictures zoom (buttons, wheel, double-click, pinch, + - 0) and a
+                // zoomed picture pans up to its own edges. Videos keep their controls.
+                const lightboxImage = ref(null)
+                const lightboxZoom = ref(1)
+                const lightboxPanX = ref(0)
+                const lightboxPanY = ref(0)
+                const lightboxCanZoom = computed(() => !!lightboxMedia.value && isLightboxImage(lightboxMedia.value))
+                const lightboxZoomLabel = computed(() => `${Math.round(lightboxZoom.value * 100)}%`)
+                const lightboxImageStyle = computed(() => ({
+                    transform: `translate3d(${lightboxPanX.value}px, ${lightboxPanY.value}px, 0) scale(${lightboxZoom.value})`,
+                    transformOrigin: 'center center',
+                    touchAction: 'none',
+                    cursor: lightboxZoom.value > 1 ? 'grab' : 'zoom-in',
+                }))
+                const resetLightboxZoom = () => {
+                    lightboxZoom.value = 1
+                    lightboxPanX.value = 0
+                    lightboxPanY.value = 0
+                }
+                // A zoomed picture pans only as far as the scaled overhang on each side.
+                const clampLightboxPan = () => {
+                    const el = lightboxImage.value
+                    const spare = lightboxZoom.value - 1
+                    const maxX = el ? spare * el.offsetWidth / 2 : 0
+                    const maxY = el ? spare * el.offsetHeight / 2 : 0
+                    lightboxPanX.value = Math.max(-maxX, Math.min(maxX, lightboxPanX.value)) || 0
+                    lightboxPanY.value = Math.max(-maxY, Math.min(maxY, lightboxPanY.value)) || 0
+                }
+                const setLightboxZoom = (value) => {
+                    lightboxZoom.value = Math.max(1, Math.min(4, Number(value) || 1))
+                    clampLightboxPan()
+                }
+                const lightboxZoomIn = () => setLightboxZoom(lightboxZoom.value + 0.5)
+                const lightboxZoomOut = () => setLightboxZoom(lightboxZoom.value - 0.5)
+                const toggleLightboxZoom = () => {
+                    if (!lightboxCanZoom.value) return
+                    if (lightboxZoom.value > 1) resetLightboxZoom()
+                    else setLightboxZoom(2)
+                }
+                const onLightboxWheel = (event) => {
+                    if (!lightboxCanZoom.value) return
+                    event.preventDefault()
+                    // In step with the distance: a trackpad sends many small deltas, a
+                    // mouse wheel a few large ones (or lines).
+                    const delta = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaY
+                    setLightboxZoom(lightboxZoom.value * Math.exp(-delta * 0.002))
+                }
+                const lightboxPointers = new Map()
+                let lightboxPinch = null
+                let lightboxDrag = null
+                const onLightboxPointerDown = (event) => {
+                    if (!lightboxCanZoom.value) return
+                    if (event.pointerType === 'mouse' && event.button !== 0) return
+                    lightboxPointers.set(event.pointerId, { x: event.clientX, y: event.clientY })
+                    event.currentTarget?.setPointerCapture?.(event.pointerId)
+                    if (lightboxPointers.size === 2) {
+                        const [a, b] = [...lightboxPointers.values()]
+                        lightboxPinch = { distance: Math.hypot(a.x - b.x, a.y - b.y), zoom: lightboxZoom.value }
+                        lightboxDrag = null
+                    } else if (lightboxZoom.value > 1) {
+                        lightboxDrag = { x: event.clientX, y: event.clientY, panX: lightboxPanX.value, panY: lightboxPanY.value }
+                    }
+                }
+                const onLightboxPointerMove = (event) => {
+                    if (!lightboxPointers.has(event.pointerId)) return
+                    lightboxPointers.set(event.pointerId, { x: event.clientX, y: event.clientY })
+                    if (lightboxPointers.size === 2 && lightboxPinch) {
+                        const [a, b] = [...lightboxPointers.values()]
+                        const distance = Math.hypot(a.x - b.x, a.y - b.y)
+                        if (lightboxPinch.distance > 0) setLightboxZoom(lightboxPinch.zoom * distance / lightboxPinch.distance)
+                        return
+                    }
+                    if (lightboxDrag) {
+                        lightboxPanX.value = lightboxDrag.panX + (event.clientX - lightboxDrag.x)
+                        lightboxPanY.value = lightboxDrag.panY + (event.clientY - lightboxDrag.y)
+                        clampLightboxPan()
+                    }
+                }
+                const onLightboxPointerUp = (event) => {
+                    lightboxPointers.delete(event.pointerId)
+                    event.currentTarget?.releasePointerCapture?.(event.pointerId)
+                    if (lightboxPointers.size < 2) lightboxPinch = null
+                    if (lightboxPointers.size === 0) lightboxDrag = null
+                }
+                const onLightboxPointerCancel = (event) => {
+                    lightboxPointers.delete(event.pointerId)
+                    lightboxPinch = null
+                    lightboxDrag = null
+                }
+                // Every new picture (open, previous, next, close) starts unzoomed.
+                watch(lightboxMedia, () => {
+                    resetLightboxZoom()
+                    lightboxPointers.clear()
+                    lightboxPinch = null
+                    lightboxDrag = null
+                })
+
                 const lightboxPrev = () => {
                     if (lightboxIndex.value > 0) {
                         lightboxIndex.value--
@@ -11869,6 +12203,20 @@
                 }
                 
                 // Global keyboard handler (replaces per-component handlers)
+                // A dialog over the chat owns the keyboard.
+                const shortcutOverlayOpen = () => !!(showSettingsModal.value || showDatePickerModal.value ||
+                    showExportRangeModal.value || tagView.value || versionsMessage.value || showChangesFeed.value ||
+                    voiceSampleDialog.show)
+                const switchChatByShortcut = (delta) => {
+                    const list = filteredChats.value
+                    if (!selectedChat.value || !list.length) return false
+                    const index = list.findIndex(c => c.id === selectedChat.value.id)
+                    if (index < 0) return false
+                    const next = list[index + delta]
+                    if (!next) return false
+                    selectChat(next)
+                    return true
+                }
                 const handleGlobalKeydown = (e) => {
                     // Skip when typing in inputs (except Escape and Ctrl+F which cascade)
                     const tag = e.target.tagName
@@ -11894,6 +12242,9 @@
                     if (lightboxOpen.value) {
                         if (e.key === 'ArrowLeft') lightboxPrev()
                         else if (e.key === 'ArrowRight') lightboxNext()
+                        else if (e.key === '+' || e.key === '=') { if (lightboxCanZoom.value) lightboxZoomIn() }
+                        else if (e.key === '-') { if (lightboxCanZoom.value) lightboxZoomOut() }
+                        else if (e.key === '0') { if (lightboxCanZoom.value) resetLightboxZoom() }
                         return
                     }
 
@@ -11904,6 +12255,14 @@
                     if (e.ctrlKey && e.key === 'f' && selectedChat.value) {
                         e.preventDefault()
                         toggleSearchBar()
+                        return
+                    }
+
+                    // Alt+Up/Down — the previous or next chat in the list, with a chat
+                    // open and no dialog over it.
+                    if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey &&
+                        (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+                        if (!shortcutOverlayOpen() && switchChatByShortcut(e.key === 'ArrowUp' ? -1 : 1)) e.preventDefault()
                         return
                     }
 
@@ -13599,6 +13958,11 @@
                     sidebarResizing,
                     startSidebarResize,
                     onMobileChatHeaderBack,
+                    contextMenuEl, contextMenuStyle, onMessageContextMenu, letPressThroughContextMenuBackdrop,
+                    moveLongPress, jumpToReply,
+                    lightboxImage, lightboxZoom, lightboxZoomLabel, lightboxImageStyle, lightboxCanZoom,
+                    resetLightboxZoom, lightboxZoomIn, lightboxZoomOut, toggleLightboxZoom, onLightboxWheel,
+                    onLightboxPointerDown, onLightboxPointerMove, onLightboxPointerUp, onLightboxPointerCancel,
                     // Jump to boundary
                     jumpToBoundary,
                     // Link previews
