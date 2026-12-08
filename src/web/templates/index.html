@@ -3826,11 +3826,11 @@
                     <button @click="closeTagView()" aria-label="Close tag search" class="text-gray-400 hover:text-white px-2 text-lg leading-none">&times;</button>
                 </div>
                 <div class="flex border-b border-gray-700/50 text-sm">
-                    <button v-for="t in tagTabs" :key="t.key" @click="setTagTab(t.key)"
-                        :disabled="t.key === 'chat' && !selectedChat"
+                    <button v-for="tab in tagTabs" :key="tab.key" @click="setTagTab(tab.key)"
+                        :disabled="tab.key === 'chat' && !selectedChat"
                         :class="['flex-1 py-2 disabled:opacity-40',
-                                 tagView.tab === t.key ? 'text-white border-b-2 border-blue-500' : 'text-tg-muted hover:text-white']">
-                        {{ t.label }}
+                                 tagView.tab === tab.key ? 'text-white border-b-2 border-blue-500' : 'text-tg-muted hover:text-white']">
+                        {{ tab.label }}
                     </button>
                 </div>
                 <div class="overflow-y-auto flex-1 min-h-[8rem]">
@@ -4226,6 +4226,37 @@
 
                     <!-- Appearance Tab -->
                     <div v-if="settingsActiveTab === 'appearance'">
+                        <!-- Interface language. System language follows the browser's
+                             languages; a picked language is remembered in this browser.
+                             The list comes from /static/i18n/languages.json. -->
+                        <div class="mb-5" role="group" aria-labelledby="ui-language-heading">
+                            <div id="ui-language-heading" class="text-xs uppercase tracking-wider font-semibold mb-2" style="color: var(--tg-muted);">{{ t('Language') }}</div>
+                            <div class="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                                <button type="button" @click="setUiLanguage('system')" :aria-pressed="usingSystemLocale ? 'true' : 'false'"
+                                    class="flex items-center gap-2 px-3 py-2 rounded-lg text-sm text-left transition-colors hover:bg-white/5"
+                                    :style="usingSystemLocale ? 'background: var(--tg-accent); color: #fff;' : 'background: var(--tg-bg); color: var(--tg-text); border: 1px solid var(--tg-border);'">
+                                    <span class="flex-1 min-w-0">
+                                        <span class="block truncate">{{ t('System language') }}</span>
+                                        <span class="block truncate text-xs opacity-75">{{ currentLanguageName }}</span>
+                                    </span>
+                                    <svg v-if="usingSystemLocale" class="w-3 h-3 shrink-0" fill="currentColor" viewBox="0 0 20 20" aria-hidden="true">
+                                        <path fill-rule="evenodd" d="M16.707 5.293a1 1 0 010 1.414l-8 8a1 1 0 01-1.414 0l-4-4a1 1 0 011.414-1.414L8 12.586l7.293-7.293a1 1 0 011.414 0z" clip-rule="evenodd"></path>
+                                    </svg>
+                                </button>
+                                <button v-for="lang in uiLanguages" :key="lang.code" :data-code="lang.code" type="button" :lang="lang.code"
+                                    @click="setUiLanguage(lang.code)" :aria-pressed="!usingSystemLocale && currentLocale === lang.code ? 'true' : 'false'"
+                                    class="flex items-center gap-2 px-3 py-2 rounded-lg text-sm text-left transition-colors hover:bg-white/5"
+                                    :style="!usingSystemLocale && currentLocale === lang.code ? 'background: var(--tg-accent); color: #fff;' : 'background: var(--tg-bg); color: var(--tg-text); border: 1px solid var(--tg-border);'">
+                                    <span class="flex-1 min-w-0">
+                                        <span class="block truncate">{{ languageNativeName(lang.code) }}</span>
+                                        <span v-if="lang.name !== languageNativeName(lang.code)" class="block truncate text-xs opacity-75" lang="en">{{ lang.name }}</span>
+                                    </span>
+                                    <svg v-if="!usingSystemLocale && currentLocale === lang.code" class="w-3 h-3 shrink-0" fill="currentColor" viewBox="0 0 20 20" aria-hidden="true">
+                                        <path fill-rule="evenodd" d="M16.707 5.293a1 1 0 010 1.414l-8 8a1 1 0 01-1.414 0l-4-4a1 1 0 011.414-1.414L8 12.586l7.293-7.293a1 1 0 011.414 0z" clip-rule="evenodd"></path>
+                                    </svg>
+                                </button>
+                            </div>
+                        </div>
                         <!-- Auto-detect toggle -->
                         <div class="mb-4">
                             <label class="flex items-center gap-2 cursor-pointer">
@@ -4239,12 +4270,12 @@
                         <div class="mb-4">
                             <div class="text-xs uppercase tracking-wider font-semibold mb-2" style="color: var(--tg-muted);">Dark Themes</div>
                             <div class="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                                <button v-for="t in themePresets.filter(x => x.type === 'dark')" :key="t.id" @click="setTheme(t.id)"
+                                <button v-for="preset in themePresets.filter(x => x.type === 'dark')" :key="preset.id" @click="setTheme(preset.id)"
                                     class="flex items-center gap-2 px-3 py-2.5 rounded-lg text-sm transition-colors hover:bg-white/5"
-                                    :style="currentTheme === t.id ? 'background: var(--tg-accent); color: #fff;' : 'background: var(--tg-bg); color: var(--tg-text); border: 1px solid var(--tg-border);'">
-                                    <span class="w-4 h-4 rounded-full shrink-0 border" style="border-color: var(--tg-border);" :style="{ backgroundColor: t.preview }"></span>
-                                    <span>{{ t.label }}</span>
-                                    <svg v-if="currentTheme === t.id" class="w-3 h-3 ml-auto" fill="currentColor" viewBox="0 0 20 20">
+                                    :style="currentTheme === preset.id ? 'background: var(--tg-accent); color: #fff;' : 'background: var(--tg-bg); color: var(--tg-text); border: 1px solid var(--tg-border);'">
+                                    <span class="w-4 h-4 rounded-full shrink-0 border" style="border-color: var(--tg-border);" :style="{ backgroundColor: preset.preview }"></span>
+                                    <span>{{ t(preset.label) }}</span>
+                                    <svg v-if="currentTheme === preset.id" class="w-3 h-3 ml-auto" fill="currentColor" viewBox="0 0 20 20">
                                         <path fill-rule="evenodd" d="M16.707 5.293a1 1 0 010 1.414l-8 8a1 1 0 01-1.414 0l-4-4a1 1 0 011.414-1.414L8 12.586l7.293-7.293a1 1 0 011.414 0z" clip-rule="evenodd"></path>
                                     </svg>
                                 </button>
@@ -4254,12 +4285,12 @@
                         <div>
                             <div class="text-xs uppercase tracking-wider font-semibold mb-2" style="color: var(--tg-muted);">Light Themes</div>
                             <div class="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                                <button v-for="t in themePresets.filter(x => x.type === 'light')" :key="t.id" @click="setTheme(t.id)"
+                                <button v-for="preset in themePresets.filter(x => x.type === 'light')" :key="preset.id" @click="setTheme(preset.id)"
                                     class="flex items-center gap-2 px-3 py-2.5 rounded-lg text-sm transition-colors hover:bg-white/5"
-                                    :style="currentTheme === t.id ? 'background: var(--tg-accent); color: #fff;' : 'background: var(--tg-bg); color: var(--tg-text); border: 1px solid var(--tg-border);'">
-                                    <span class="w-4 h-4 rounded-full shrink-0 border" style="border-color: var(--tg-border);" :style="{ backgroundColor: t.preview }"></span>
-                                    <span>{{ t.label }}</span>
-                                    <svg v-if="currentTheme === t.id" class="w-3 h-3 ml-auto" fill="currentColor" viewBox="0 0 20 20">
+                                    :style="currentTheme === preset.id ? 'background: var(--tg-accent); color: #fff;' : 'background: var(--tg-bg); color: var(--tg-text); border: 1px solid var(--tg-border);'">
+                                    <span class="w-4 h-4 rounded-full shrink-0 border" style="border-color: var(--tg-border);" :style="{ backgroundColor: preset.preview }"></span>
+                                    <span>{{ t(preset.label) }}</span>
+                                    <svg v-if="currentTheme === preset.id" class="w-3 h-3 ml-auto" fill="currentColor" viewBox="0 0 20 20">
                                         <path fill-rule="evenodd" d="M16.707 5.293a1 1 0 010 1.414l-8 8a1 1 0 01-1.414 0l-4-4a1 1 0 011.414-1.414L8 12.586l7.293-7.293a1 1 0 011.414 0z" clip-rule="evenodd"></path>
                                     </svg>
                                 </button>
@@ -4721,8 +4752,8 @@
                                     <div>
                                         <label class="text-[10px] block mb-0.5" style="color: var(--tg-muted);">Transcribe ahead of time (others on demand)</label>
                                         <div class="flex flex-wrap gap-3 text-xs" style="color: var(--tg-muted);">
-                                            <label v-for="t in TRANSCRIBABLE_TYPES" :key="t" class="flex items-center gap-1">
-                                                <input type="checkbox" :checked="transcriptionTypeOn(t)" @change="toggleTranscriptionType(t)"> {{ t }}
+                                            <label v-for="mediaType in TRANSCRIBABLE_TYPES" :key="mediaType" class="flex items-center gap-1">
+                                                <input type="checkbox" :checked="transcriptionTypeOn(mediaType)" @change="toggleTranscriptionType(mediaType)"> {{ mediaType }}
                                             </label>
                                         </div>
                                     </div>
@@ -5439,6 +5470,151 @@
 
         createApp({
             setup() {
+                // ---- Interface language ----
+                // Every interface string is written in English and shown through t(),
+                // which looks the English text up in the chosen language's dictionary
+                // and falls back to the English text for a missing or non-string
+                // entry. Archived content (messages, transcripts, chat, folder and
+                // sender names, file names, search snippets) never goes through t().
+                //
+                // To add a language, add /static/i18n/<code>.json (the keys of en.json,
+                // with translated values) and one { "code", "name", "native" } entry in
+                // /static/i18n/languages.json. Nothing in this file changes.
+                //
+                // The page mounts in English straight away; a non-English choice
+                // applies when its dictionary arrives, so an English reader waits for
+                // nothing.
+                const UI_LOCALE_KEY = 'viewerLocale'
+                const UI_LANGUAGE_ENGLISH = { code: 'en', name: 'English', native: 'English' }
+                const UI_RTL_LANGUAGES = new Set(['ar', 'he', 'fa', 'ur'])
+                const currentLocale = ref('en')
+                // Plain object on purpose: currentLocale is the one reactive trigger,
+                // and it always changes after the dictionary it names is in place.
+                let i18nData = {}
+                const uiLanguages = ref([UI_LANGUAGE_ENGLISH])
+                const readStoredLocale = () => { try { return localStorage.getItem(UI_LOCALE_KEY) } catch (e) { return null } }
+                const writeStoredLocale = (code) => { try { localStorage.setItem(UI_LOCALE_KEY, code); return true } catch (e) { return false } }
+                const clearStoredLocale = () => { try { localStorage.removeItem(UI_LOCALE_KEY); return true } catch (e) { return false } }
+                const usingSystemLocale = ref(!readStoredLocale())
+                const browserLocales = () => (navigator.languages && navigator.languages.length)
+                    ? navigator.languages
+                    : [navigator.language || 'en']
+                // A browser tag ("es-MX", "zh-Hant-TW") to a dictionary code, or null.
+                // Chinese goes by script, then by region: TW, HK and MO read
+                // Traditional, CN, SG and a bare "zh" read Simplified.
+                const resolveLocaleCode = (requested, available) => {
+                    if (!requested) return null
+                    const value = String(requested).toLowerCase()
+                    if (available.has(value)) return value
+                    const parts = value.split('-')
+                    if (parts[0] === 'zh') {
+                        const traditional = parts.includes('hant') || parts.includes('tw') || parts.includes('hk') || parts.includes('mo')
+                        const simplified = parts.includes('hans') || parts.includes('cn') || parts.includes('sg') || parts.length === 1
+                        if (traditional && available.has('zh-hant')) return 'zh-hant'
+                        if (simplified && available.has('zh-hans')) return 'zh-hans'
+                    }
+                    return available.has(parts[0]) ? parts[0] : null
+                }
+                const systemLocaleCode = () => {
+                    const available = new Set(uiLanguages.value.map((row) => row.code))
+                    for (const candidate of browserLocales()) {
+                        const code = resolveLocaleCode(candidate, available)
+                        if (code) return code
+                    }
+                    return 'en'
+                }
+                const showUiLocale = (code, data) => {
+                    i18nData = data
+                    currentLocale.value = code
+                    document.documentElement.lang = code
+                    document.documentElement.dir = UI_RTL_LANGUAGES.has(code) ? 'rtl' : 'ltr'
+                    return code
+                }
+                // Each call takes a ticket. A dictionary that arrives (or fails) after
+                // a newer choice, English and the system language included, is
+                // dropped, so a slow fetch never undoes what the reader picked last.
+                let uiLocaleRequest = 0
+                const applyUiLocale = async (code) => {
+                    const request = ++uiLocaleRequest
+                    const available = new Set(uiLanguages.value.map((row) => row.code))
+                    if (!code || code === 'en' || !available.has(code)) return showUiLocale('en', {})
+                    try {
+                        const response = await fetch(`/static/i18n/${encodeURIComponent(code)}.json`, {
+                            credentials: 'same-origin',
+                            cache: 'no-cache',
+                            signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined,
+                        })
+                        if (request !== uiLocaleRequest) return currentLocale.value
+                        if (!response.ok) throw new Error(`HTTP ${response.status}`)
+                        const data = await response.json()
+                        if (request !== uiLocaleRequest) return currentLocale.value
+                        if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('not an object')
+                        return showUiLocale(code, data)
+                    } catch (e) {
+                        if (request !== uiLocaleRequest) return currentLocale.value
+                        console.warn('[i18n] could not load', code, e)
+                        return showUiLocale('en', {})
+                    }
+                }
+                // The language list first (a missing or broken list leaves English
+                // alone), then the remembered choice or else the browser's languages.
+                const initUiLocale = async () => {
+                    try {
+                        const response = await fetch('/static/i18n/languages.json', {
+                            credentials: 'same-origin',
+                            cache: 'no-cache',
+                            signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined,
+                        })
+                        if (response.ok) {
+                            const rows = await response.json()
+                            if (Array.isArray(rows)) {
+                                uiLanguages.value = [
+                                    UI_LANGUAGE_ENGLISH,
+                                    ...rows.filter((row) => row && typeof row.code === 'string' && row.code && row.code !== 'en'
+                                        && typeof row.name === 'string'),
+                                ]
+                            }
+                        }
+                    } catch (e) {
+                        console.warn('[i18n] could not load the language list', e)
+                    }
+                    const saved = readStoredLocale()
+                    const available = new Set(uiLanguages.value.map((row) => row.code))
+                    const wanted = saved ? resolveLocaleCode(saved, available) : systemLocaleCode()
+                    return applyUiLocale(wanted || 'en')
+                }
+                // The English text is the key; params fill its {name} slots, and a
+                // {name} with no value stays as written.
+                const t = (key, params) => {
+                    if (!key) return ''
+                    const entry = currentLocale.value === 'en' || !Object.prototype.hasOwnProperty.call(i18nData, key)
+                        ? key
+                        : i18nData[key]
+                    const value = typeof entry === 'string' ? entry : String(key)
+                    if (!params) return value
+                    return value.replace(/\{(\w+)\}/g, (match, name) =>
+                        params[name] == null ? match : String(params[name]))
+                }
+                const languageNativeName = (code) => {
+                    const found = uiLanguages.value.find((row) => row.code === code)
+                    return found?.native || found?.name || code
+                }
+                const currentLanguageName = computed(() => languageNativeName(currentLocale.value))
+                // 'system' forgets the remembered choice and follows the browser again.
+                const setUiLanguage = async (code) => {
+                    if (code === 'system') {
+                        clearStoredLocale()
+                        usingSystemLocale.value = true
+                        await applyUiLocale(systemLocaleCode())
+                        return
+                    }
+                    if (!uiLanguages.value.some((row) => row.code === code)) return
+                    writeStoredLocale(code)
+                    usingSystemLocale.value = false
+                    await applyUiLocale(code)
+                }
+                initUiLocale()
+
                 const chats = ref([])
                 const messages = ref([])
                 const messageVersionsByMessage = ref({})
@@ -5661,7 +5837,7 @@
                     localStorage.setItem('tg-theme', themeId)
                     // Update theme-color meta
                     const meta = document.querySelector('meta[name="theme-color"]')
-                    const preset = themePresets.find(t => t.id === themeId)
+                    const preset = themePresets.find(p => p.id === themeId)
                     if (meta && preset) meta.content = preset.preview
                 }
                 const toggleThemeAutoDetect = () => {
@@ -6145,10 +6321,10 @@
                 // The transcript button: a downloaded file with sound and no OCR/translation in ocr_text.
                 const canTranscribe = (msg) => !!(isMasterOrAbove.value && advancedFeatures.transcription
                     && aiConfig.transcription?.enabled && msg?.media?.file_path && hasSound(msg) && !msg.ocr_text)
-                const transcriptionTypeOn = (t) => (aiConfig.transcription.types || 'voice').split(',').map(x => x.trim()).includes(t)
-                const toggleTranscriptionType = (t) => {
+                const transcriptionTypeOn = (mediaType) => (aiConfig.transcription.types || 'voice').split(',').map(x => x.trim()).includes(mediaType)
+                const toggleTranscriptionType = (mediaType) => {
                     const on = new Set((aiConfig.transcription.types || 'voice').split(',').map(x => x.trim()).filter(Boolean))
-                    if (on.has(t)) on.delete(t); else on.add(t)
+                    if (on.has(mediaType)) on.delete(mediaType); else on.add(mediaType)
                     aiConfig.transcription.types = TRANSCRIBABLE_TYPES.filter(x => on.has(x)).join(',')
                     aiConfigDirty.value = true
                 }
@@ -7362,7 +7538,7 @@
                         }
                     }
                     const topicId = Number(full.reply_to_top_id ?? 1)
-                    const topic = topics.value.find(t => Number(t.id) === topicId) ||
+                    const topic = topics.value.find(candidate => Number(candidate.id) === topicId) ||
                         { id: topicId, title: topicId === 1 ? 'General' : 'Topic' }
                     await asWalkPick(() => selectTopic(chat, topic, { targetRow: full }))
                 }
@@ -8308,7 +8484,7 @@
                     if (!row) return 'missing'
                     // Messages from before the chat became a forum carry no topic: General.
                     const topicId = Number(row.reply_to_top_id ?? 1)
-                    const topic = topics.value.find(t => Number(t.id) === topicId) ||
+                    const topic = topics.value.find(candidate => Number(candidate.id) === topicId) ||
                         { id: topicId, title: topicId === 1 ? 'General' : 'Topic' }
                     return asLinkPick(() => selectTopic(chat, topic, { targetRow: row }))
                 }
@@ -11152,6 +11328,11 @@
                 }
                 const fullStamp = (iso) => (iso && moment.utc(iso).isValid() ? `${formatDateFull(iso)} at ${formatTime(iso)}` : '')
                 const formatCount = (n) => (Number(n) || 0).toLocaleString()
+                // A counted label: plural(n, '{count} message', '{count} messages').
+                // The form follows the number; {count} shows it grouped.
+                const plural = (count, one, many) => {
+                    return t(Number(count) === 1 ? one : many, { count: formatCount(count) })
+                }
 
                 // ---- Reactions taken back (removed_reactions, newest first) ----
                 // One entry per emoji with its latest drop: count is how many went,
@@ -14665,6 +14846,14 @@
                     showSettingsModal,
                     settingsActiveTab,
                     openSettings,
+                    t,
+                    plural,
+                    currentLocale,
+                    uiLanguages,
+                    usingSystemLocale,
+                    setUiLanguage,
+                    languageNativeName,
+                    currentLanguageName,
                     showAiPanel,
                     aiSelectedModel,
                     aiActiveTab,
