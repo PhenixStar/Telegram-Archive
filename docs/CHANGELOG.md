@@ -50,7 +50,9 @@ backup container before the viewer.
   list is empty and stays true during a session; a blank search can page.
 - **Dependencies** (upstream #639, #648, #664): Telethon 1.46.0, FastAPI 0.165,
   Starlette 1.10, httpx 0.29, uvicorn 0.56, alembic 1.20, pydantic 2.14,
-  cryptography 51, filelock 4.3.
+  cryptography 51, filelock 4.3, and the remaining runtime packages level with
+  upstream's lock (soupsieve, certifi, urllib3, anyio, pywebpush and others;
+  websockets 16.1.1).
 
 ### Fixed
 - Newer pages of a forum topic no longer pull in other topics' messages.
