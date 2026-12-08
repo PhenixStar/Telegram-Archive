@@ -59,11 +59,22 @@ class SyncMixin:
     def _keep_archived_identity(cls, data: dict[str, Any], update_set: dict[str, Any]) -> None:
         # A deleted account also arrives without a phone. Keep the archived
         # phone with the names; a snapshot that does carry a phone still sets it.
-        if cls._empty_user_identity(data):
+        # The explicit flag comes from Telethon's User.deleted; the all-empty
+        # shape stays for callers that do not pass it.
+        if data.get("account_deleted") or cls._empty_user_identity(data):
             for key in ("first_name", "last_name", "username"):
                 update_set.pop(key, None)
             if not data.get("phone"):
                 update_set.pop("phone", None)
+
+    @staticmethod
+    def _record_account_deletion(data: dict[str, Any], values: dict[str, Any], update_set: dict[str, Any], column) -> None:
+        # account_deleted_at is set the first time a snapshot reports the
+        # account deleted, then never cleared and never moved: a later snapshot
+        # without the flag leaves it, and a later one with it keeps the first time.
+        if data.get("account_deleted"):
+            values["account_deleted_at"] = datetime.utcnow()
+            update_set["account_deleted_at"] = func.coalesce(column, values["account_deleted_at"])
 
     @retry_on_locked()
     async def upsert_chat(self, chat_data: dict[str, Any]) -> int:
@@ -89,6 +100,7 @@ class SyncMixin:
                 "participants_count": chat_data.get("participants_count"),
                 "is_forum": chat_data.get("is_forum", 0),
                 "is_archived": chat_data.get("is_archived", 0),
+                "account_deleted_at": None,
                 "updated_at": datetime.utcnow(),
             }
 
@@ -116,6 +128,7 @@ class SyncMixin:
             # dropped its public username is not one.
             if chat_data.get("type") == "private":
                 self._keep_archived_identity(chat_data, update_set)
+                self._record_account_deletion(chat_data, values, update_set, Chat.account_deleted_at)
             # Every change of the recorded profile photo goes to avatar_history
             # (018), read before the upsert overwrites it. A missing chat row
             # counts as a stored None, so a new chat with no photo records nothing.
@@ -333,6 +346,7 @@ class SyncMixin:
                     "avatar_photo_id": row.Chat.avatar_photo_id,
                     "is_forum": row.Chat.is_forum,
                     "is_archived": row.Chat.is_archived,
+                    "account_deleted_at": row.Chat.account_deleted_at,
                     "last_synced_message_id": row.Chat.last_synced_message_id,
                     "created_at": row.Chat.created_at,
                     "updated_at": row.Chat.updated_at,
@@ -396,6 +410,7 @@ class SyncMixin:
                 "avatar_photo_id": chat.avatar_photo_id,
                 "is_forum": chat.is_forum,
                 "is_archived": chat.is_archived,
+                "account_deleted_at": chat.account_deleted_at,
             }
 
     # ========== User Operations ==========
@@ -406,6 +421,8 @@ class SyncMixin:
         A snapshot of a deleted Telegram account carries no first name, last
         name or username. That snapshot keeps the archived identity instead of
         erasing it; a snapshot that carries a phone still refreshes the phone.
+        ``account_deleted`` (Telethon's ``User.deleted``) keeps the identity too,
+        and sets ``account_deleted_at`` the first time it is true.
         """
         from sqlalchemy.dialects.postgresql import insert as pg_insert
         from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -420,6 +437,10 @@ class SyncMixin:
                 "is_bot": 1 if user_data.get("is_bot") else 0,
                 "updated_at": datetime.utcnow(),
             }
+            # The deletion time must be in the inserted values before the
+            # statement is built, or a user first seen deleted is never stamped.
+            deletion_set: dict[str, Any] = {}
+            self._record_account_deletion(user_data, values, deletion_set, User.account_deleted_at)
 
             if self._is_sqlite:
                 stmt = sqlite_insert(User).values(**values)
@@ -434,6 +455,7 @@ class SyncMixin:
                 "is_bot": stmt.excluded.is_bot,
                 "updated_at": datetime.utcnow(),
             }
+            update_set.update(deletion_set)
             self._keep_archived_identity(user_data, update_set)
             stmt = stmt.on_conflict_do_update(index_elements=["id"], set_=update_set)
 
@@ -454,7 +476,27 @@ class SyncMixin:
                 "last_name": user.last_name,
                 "phone": user.phone,
                 "is_bot": user.is_bot,
+                "account_deleted_at": user.account_deleted_at,
             }
+
+    async def attach_sender_deletions(self, messages: list[dict[str, Any]]) -> None:
+        """Add ``sender_account_deleted_at`` to message rows, from the senders' rows.
+
+        The message queries that join the users table carry the field themselves.
+        This fills it in for rows whose query did not select it (the pinned
+        messages), so every message the API serves names a deleted sender the
+        same way.
+        """
+        sender_ids = {msg.get("sender_id") for msg in messages if msg.get("sender_id") is not None}
+        deletions: dict[int, datetime | None] = {}
+        if sender_ids:
+            async with self.db_manager.async_session_factory() as session:
+                rows = await session.execute(
+                    select(User.id, User.account_deleted_at).where(User.id.in_(sender_ids))
+                )
+                deletions = {row.id: row.account_deleted_at for row in rows}
+        for msg in messages:
+            msg["sender_account_deleted_at"] = deletions.get(msg.get("sender_id"))
 
     # ========== Sync Status Operations ==========
 

@@ -1171,6 +1171,7 @@ class MessageMixin:
                     User.first_name,
                     User.last_name,
                     User.username,
+                    User.account_deleted_at.label("sender_account_deleted_at"),
                     Media.id.label("media_id"),
                     Media.type.label("media_type"),
                     Media.file_path.label("media_file_path"),
@@ -1252,6 +1253,7 @@ class MessageMixin:
                 msg["first_name"] = row.first_name
                 msg["last_name"] = row.last_name
                 msg["username"] = row.username
+                msg["sender_account_deleted_at"] = row.sender_account_deleted_at
 
                 # v6.0.0: Media as nested object
                 if row.media_type:
@@ -1387,6 +1389,7 @@ class MessageMixin:
                     User.first_name,
                     User.last_name,
                     User.username,
+                    User.account_deleted_at.label("sender_account_deleted_at"),
                     Media.id.label("media_id"),
                     Media.type.label("media_type"),
                     Media.file_path.label("media_file_path"),
@@ -1447,6 +1450,7 @@ class MessageMixin:
                 msg["first_name"] = row.first_name
                 msg["last_name"] = row.last_name
                 msg["username"] = row.username
+                msg["sender_account_deleted_at"] = row.sender_account_deleted_at
 
                 if row.media_type:
                     msg["media"] = {
@@ -1603,6 +1607,7 @@ class MessageMixin:
                     User.first_name,
                     User.last_name,
                     User.username,
+                    User.account_deleted_at.label("sender_account_deleted_at"),
                     Media.id.label("media_id"),
                     Media.type.label("media_type"),
                     Media.file_path.label("media_file_path"),
@@ -1643,6 +1648,7 @@ class MessageMixin:
             msg["first_name"] = row.first_name
             msg["last_name"] = row.last_name
             msg["username"] = row.username
+            msg["sender_account_deleted_at"] = row.sender_account_deleted_at
 
             # v6.0.0: Media as nested object
             if row.media_type:

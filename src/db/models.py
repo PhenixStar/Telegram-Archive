@@ -52,6 +52,10 @@ class Chat(Base):
     # Profile photo id this account currently sees for the chat (018). NULL is
     # "no photo" once a sighting exists in avatar_history, else "never recorded".
     avatar_photo_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    # When the archive first saw the account behind a private chat reported as
+    # deleted by Telegram (029). Set once and never cleared; the names it held
+    # before stay in first_name/last_name/username.
+    account_deleted_at: Mapped[datetime | None] = mapped_column(DateTime)
     last_synced_message_id: Mapped[int] = mapped_column(BigInteger, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
@@ -206,6 +210,9 @@ class User(Base):
     last_name: Mapped[str | None] = mapped_column(String(255))
     phone: Mapped[str | None] = mapped_column(String(50))
     is_bot: Mapped[int] = mapped_column(Integer, default=0)  # 0 or 1
+    # When the archive first saw this user reported as deleted by Telegram
+    # (029). Set once and never cleared, like chats.account_deleted_at.
+    account_deleted_at: Mapped[datetime | None] = mapped_column(DateTime)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, server_default=func.now()

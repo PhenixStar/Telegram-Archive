@@ -1636,6 +1636,16 @@ class TelegramBackup(BackupMediaMixin, BackupExtractionMixin):
         # Save chat information
         chat_data = self._extract_chat_data(entity, is_archived=is_archived)
         await self.db.upsert_chat(chat_data)
+        # A deleted account sends no more messages, so the sender path never
+        # writes its users row again. Record the deletion there from the dialog.
+        # Best effort: a failed users row must never cost the chat its messages.
+        if chat_data.get("account_deleted") is True:
+            try:
+                sender_data = self._extract_user_data(entity)
+                if sender_data:
+                    await self.db.upsert_user(sender_data)
+            except Exception as e:
+                logger.warning(f"Could not record the deleted account on its user row: {e.__class__.__name__}")
 
         # Fetch forum topics early (cheap, message-independent API call) so the viewer
         # shows the topic list immediately, before the slow media backfill (issue #200).

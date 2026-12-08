@@ -50,6 +50,7 @@ from .custom_emoji import (
 from .db import DatabaseAdapter, create_adapter
 from .media_integrity import check_complete_download, declared_document_size, visible_media_root
 from .message_utils import (
+    account_deleted,
     compute_file_hash,
     download_and_shard_media,
     extract_extended_media_details,
@@ -1391,6 +1392,7 @@ class TelegramListener:
                         "username": getattr(chat_entity, "username", None),
                         "first_name": getattr(chat_entity, "first_name", None),
                         "last_name": getattr(chat_entity, "last_name", None),
+                        "account_deleted": account_deleted(chat_entity),
                     }
                     await self.db.upsert_chat(chat_data)
 
@@ -1416,6 +1418,7 @@ class TelegramListener:
                         "last_name": sender.last_name,
                         "phone": sender.phone,
                         "is_bot": sender.bot,
+                        "account_deleted": account_deleted(sender),
                     }
                     await self.db.upsert_user(user_data)
                     sender_user = user_data
@@ -1679,6 +1682,8 @@ class TelegramListener:
                                 "type": "channel" if hasattr(entity, "broadcast") else "group",
                                 "title": getattr(entity, "title", None),
                                 "username": getattr(entity, "username", None),
+                                # A fresh entity, so it reports the deletion too.
+                                "account_deleted": account_deleted(entity),
                             }
                             await self.db.upsert_chat(chat_data)
                             logger.info(f"✅ Chat {chat_id} metadata updated")

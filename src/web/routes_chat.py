@@ -422,6 +422,10 @@ async def get_pinned_messages(chat_id: int, user: UserContext = Depends(require_
 
     try:
         pinned_messages = await deps.db.get_pinned_messages(chat_id)
+        # The pinned query does not join the users table's deletion column, so
+        # it is filled in here: a message names a deleted sender the same way
+        # everywhere else in the API.
+        await deps.db.attach_sender_deletions(pinned_messages)
         return pinned_messages
     except Exception as e:
         logger.error(f"Error fetching pinned messages: {e}", exc_info=True)
