@@ -937,6 +937,30 @@
             to { background-position: 200% 0; }
         }
 
+        /* A deleted account whose name the archive kept: the name stays, and this
+           tag, with a crossed person, says the account is gone. Muted, so it reads
+           as a status, not a name. On a narrow line the tag gives way first (it
+           shrinks far faster than the name) down to its icon, which always stays. */
+        .deleted-account-tag {
+            display: inline-flex;
+            align-items: center;
+            gap: 3px;
+            flex-shrink: 1000;
+            min-width: 13px;
+            overflow: hidden;
+            white-space: nowrap;
+            vertical-align: baseline;
+            font-size: 12px;
+            line-height: 16px;
+            font-weight: 500;
+            color: var(--tg-muted);
+        }
+        .deleted-account-tag svg {
+            width: 13px;
+            height: 13px;
+            flex-shrink: 0;
+        }
+
         /* Context Menu Entry Animation */
         .ctx-menu-enter {
             animation: ctx-menu-in 0.1s ease-out;
@@ -1899,11 +1923,14 @@
                                 <!-- Normal mode: full chat info (v-show for perf — avoids DOM churn) -->
                                 <div v-show="!sidebarFocusCompact" class="flex-1 min-w-0">
                                     <div class="flex justify-between items-baseline gap-2">
-                                        <div class="min-w-0 flex-1 overflow-hidden pr-1">
-                                            <h3 class="font-semibold truncate text-white">
+                                        <!-- A deleted account whose name the archive kept shows that
+                                             name and, after it, a tag that says the account is gone. -->
+                                        <div class="min-w-0 flex-1 overflow-hidden pr-1 flex items-baseline gap-1.5">
+                                            <h3 class="font-semibold truncate text-white min-w-0">
                                                 <span v-if="chat.is_forum" class="text-blue-400 mr-1 text-xs" title="Forum">#</span>
                                                 {{ getChatName(chat) }}
                                             </h3>
+                                            <span v-if="isKeptDeletedAccount(chat)" class="deleted-account-tag" title="Deleted account"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><circle cx="12" cy="8" r="4" stroke-width="2"/><path d="M4 21a8 8 0 0 1 12.5-6.6" stroke-width="2" stroke-linecap="round"/><path d="m17 17 4 4m0-4-4 4" stroke-width="2" stroke-linecap="round"/></svg><span class="truncate">Deleted account</span></span>
                                         </div>
                                         <div class="flex items-center gap-1.5 shrink-0">
                                             <span v-if="hasUnread(chat)" class="w-2 h-2 rounded-full shrink-0" style="background: var(--tg-accent);"></span>
@@ -1921,7 +1948,7 @@
                                         <template v-else>
                                             <span v-if="chat.username" class="text-blue-400 font-mono text-xs">@{{ chat.username }}</span>
                                             <span v-if="chat.username"> • </span>
-                                            <span class="text-xs">{{ chat.type }}</span>
+                                            <span class="text-xs">{{ chatStatusLabel(chat) }}</span>
                                         </template>
                                     </p>
                                 </div>
@@ -1955,6 +1982,7 @@
                                     class="px-3 py-2 cursor-pointer hover:bg-tg-hover transition-colors border-b" style="border-color: var(--tg-border);">
                                     <div class="flex items-center gap-2 mb-0.5">
                                         <span class="text-xs font-medium truncate" style="color: var(--tg-text);">{{ result.first_name || result.username || 'Unknown' }}</span>
+                                        <span v-if="isDeletedSender(result)" class="deleted-account-tag" title="Deleted account"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><circle cx="12" cy="8" r="4" stroke-width="2"/><path d="M4 21a8 8 0 0 1 12.5-6.6" stroke-width="2" stroke-linecap="round"/><path d="m17 17 4 4m0-4-4 4" stroke-width="2" stroke-linecap="round"/></svg><span class="truncate">Deleted account</span></span>
                                         <span class="text-xs truncate" style="color: var(--tg-muted);">in {{ chats.find(c => c.id === result.chat_id)?.title || 'Chat ' + result.chat_id }}</span>
                                         <span class="text-xs ml-auto shrink-0" style="color: var(--tg-muted);">{{ result.date ? new Date(result.date).toLocaleDateString() : '' }}</span>
                                     </div>
@@ -2050,7 +2078,7 @@
                                             <template v-if="currentNav.type === 'chat' && currentNav.topicTitle">
                                                 # {{ currentNav.topicTitle }}
                                             </template>
-                                            <template v-else>{{ selectedChat.type }}</template>
+                                            <template v-else>{{ chatStatusLabel(selectedChat) }}</template>
                                         </span>
                                     </span>
                                 </button>
@@ -2588,6 +2616,7 @@
                                         class="text-xs font-bold mb-1 cursor-pointer hover:underline" :style="{ color: getSenderNameColor(msg) }"
                                         @contextmenu.prevent="openContextMenu($event, 'sender', msg)">
                                         {{ getSenderName(msg) }}
+                                        <span v-if="isDeletedSender(msg)" class="deleted-account-tag ms-1.5 font-medium" title="Deleted account"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><circle cx="12" cy="8" r="4" stroke-width="2"/><path d="M4 21a8 8 0 0 1 12.5-6.6" stroke-width="2" stroke-linecap="round"/><path d="m17 17 4 4m0-4-4 4" stroke-width="2" stroke-linecap="round"/></svg><span class="truncate">Deleted account</span></span>
                                     </div>
 
                                     <!-- A deleted message, opened: "Deleted · 21:59" with the time the
@@ -9945,10 +9974,33 @@
                     return parts.length ? parts.join(' · ') : null
                 }
 
+                // Deleted when the archive recorded Telegram reporting the account
+                // deleted (account_deleted_at, beside the name it kept), or, for a row
+                // whose names an older snapshot already erased, when no name is left.
                 const isDeletedChat = (chat) => {
                     if (!chat) return false
+                    if (chat.account_deleted_at) return true
                     const name = getChatName(chat)
                     return name === 'Deleted Account'
+                }
+
+                // A deleted account that still shows its kept name, so it needs a tag to
+                // say the account is gone. One with no name left already reads "Deleted
+                // Account" and takes no tag.
+                const isKeptDeletedAccount = (chat) => {
+                    return !!chat?.account_deleted_at && getChatName(chat) !== 'Deleted Account'
+                }
+
+                // The sender of this message (or search hit) was seen deleted.
+                const isDeletedSender = (msg) => {
+                    return !!msg?.sender_account_deleted_at
+                }
+
+                // The header's status line (and a chat row with no last message): the
+                // chat's type, or "deleted account" for a contact Telegram reports gone.
+                const chatStatusLabel = (chat) => {
+                    if (!chat) return ''
+                    return isDeletedChat(chat) && chat.type === 'private' ? 'deleted account' : chat.type
                 }
 
                 const isAudioFile = (msg) => {
@@ -14462,6 +14514,7 @@
                     startSidebarResize,
                     onMobileChatHeaderBack,
                     searchHitLabel, canStepSearchHit,
+                    isKeptDeletedAccount, isDeletedSender, chatStatusLabel,
                     hitWalk, hitWalkInContext, hitWalkLabel, canStepHitWalk, stepHitWalk, showHitWalkList,
                     showHitWalkInChat, closeHitWalk, startGlobalWalk, onHeaderSearchEnter, onOverlaySearchEnter,
                     contextMenuEl, contextMenuStyle, onMessageContextMenu, letPressThroughContextMenuBackdrop,
