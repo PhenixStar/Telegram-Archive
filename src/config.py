@@ -78,6 +78,25 @@ def sync_deletions_edits_window(config) -> float:
     return days
 
 
+def sync_deletions_edits_older_budget(config) -> int:
+    """How many older messages the rotating full pass re-checks per run, or 0 when off.
+
+    SYNC_DELETIONS_EDITS_OLDER_PER_RUN only means something with
+    SYNC_DELETIONS_EDITS on and SYNC_DELETIONS_EDITS_DAYS above 0: with no window
+    every run already re-reads every message. Test doubles built on MagicMock
+    answer any attribute with a mock, which must read as 0, so a mock config
+    keeps today's behaviour.
+    """
+    if getattr(config, "sync_deletions_edits", False) is not True:
+        return 0
+    if sync_deletions_edits_window(config) <= 0:
+        return 0
+    budget = getattr(config, "sync_deletions_edits_older_per_run", 0)
+    if isinstance(budget, bool) or not isinstance(budget, int):
+        return 0
+    return max(0, budget)
+
+
 def build_telegram_proxy_from_env() -> dict | None:
     """Build Telethon proxy configuration from environment variables."""
     proxy_type = os.getenv("TELEGRAM_PROXY_TYPE", "").strip().lower()
@@ -504,6 +523,14 @@ class Config:
         # millions of messages takes days. 0 (default) re-reads every stored message.
         # Floored at 0; a non-number stops startup (float() raises ValueError).
         self.sync_deletions_edits_days = max(0.0, float(os.getenv("SYNC_DELETIONS_EDITS_DAYS", "0") or "0"))
+        # SYNC_DELETIONS_EDITS_OLDER_PER_RUN: with a window set, also re-check up to
+        # this many OLDER messages per run, rotating over the chats whose last full
+        # pass is oldest. 0 (default) leaves older messages to a run with
+        # SYNC_DELETIONS_EDITS_DAYS=0, as before. Floored at 0; a non-integer
+        # stops startup (int() raises ValueError).
+        self.sync_deletions_edits_older_per_run = max(
+            0, int(os.getenv("SYNC_DELETIONS_EDITS_OLDER_PER_RUN", "0") or "0")
+        )
 
         # Media verification mode
         # When enabled, checks all media files on disk and re-downloads missing/corrupted ones
@@ -747,6 +774,12 @@ class Config:
                     f"SYNC_DELETIONS_EDITS enabled - this will check messages from the last {days:g} days "
                     "for deletions/edits"
                 )
+                budget = sync_deletions_edits_older_budget(self)
+                if budget > 0:
+                    logger.warning(
+                        f"SYNC_DELETIONS_EDITS_OLDER_PER_RUN={budget} - each run also re-checks up to {budget} "
+                        "older messages, rotating over the chats whose last full pass is oldest"
+                    )
             else:
                 logger.warning(
                     "SYNC_DELETIONS_EDITS enabled - this will check ALL messages for deletions/edits (expensive!)"

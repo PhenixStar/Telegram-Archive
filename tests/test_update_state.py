@@ -439,7 +439,10 @@ class TestTelethonContract:
         client.session.close()
 
     def test_telethon_version_is_the_one_this_was_checked_against(self):
-        assert telethon.__version__ == "1.45.0", (
+        # 1.46.0 was diffed against 1.45.0 file by file: outside telethon/tl
+        # (a layer bump) only client/messages.py and version.py changed, so
+        # connect(), _on_login, catch_up and the MessageBox code are identical.
+        assert telethon.__version__ == "1.46.0", (
             "Telethon changed: re-read src/update_state.py against the new connect(), "
             "_on_login and MessageBox.load before bumping this pin"
         )

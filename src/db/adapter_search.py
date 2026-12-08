@@ -111,6 +111,7 @@ class SearchMixin:
             sql = f"""
                 SELECT m.id, m.chat_id, m.text, m.date, m.sender_id,
                        u.first_name, u.last_name, u.username,
+                       u.account_deleted_at as sender_account_deleted_at,
                        snippet(messages_fts, 0, '<b>', '</b>', '...', 40) as snippet,
                        rank
                 FROM messages_fts fts
@@ -138,6 +139,7 @@ class SearchMixin:
                     "first_name": row.first_name,
                     "last_name": row.last_name,
                     "username": row.username,
+                    "sender_account_deleted_at": row.sender_account_deleted_at,
                     "snippet": self._sanitize_fts_snippet(row.snippet),
                 }
                 for row in rows

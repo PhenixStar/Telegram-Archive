@@ -431,8 +431,14 @@ class TestHardDeleteRemovesCachedThumbnails:
 def test_cached_thumbnail_paths_cover_every_size_and_the_placeholder(tmp_path):
     paths = cached_thumbnail_paths(tmp_path, "-1002/photo.jpg")
     rel = sorted(str(p.relative_to(tmp_path)) for p in paths)
+    # The shared 320 cache is keyed by the full name; the other tiers, and the
+    # 200 and 400 entries written before the 320 size existed, by stem.
     assert rel == sorted(
-        [*(f".thumbs/{size}/-1002/photo.webp" for size in (64, 200, 400, 800)), ".thumbs/lqip/-1002/photo.b64"]
+        [
+            *(f".thumbs/{size}/-1002/photo.webp" for size in (64, 200, 400, 800)),
+            ".thumbs/320/-1002/photo.jpg.webp",
+            ".thumbs/lqip/-1002/photo.b64",
+        ]
     )
 
 

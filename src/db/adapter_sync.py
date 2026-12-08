@@ -12,7 +12,7 @@ import shutil
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import and_, delete, func, or_, select, text
+from sqlalchemy import and_, delete, func, literal, or_, select, text
 
 from .adapter import retry_on_locked
 from .models import (
@@ -49,6 +49,33 @@ class SyncMixin:
 
     # ========== Chat Operations ==========
 
+    @staticmethod
+    def _empty_user_identity(data: dict[str, Any]) -> bool:
+        # A full Telegram snapshot of a deleted user has all three keys set
+        # to empty values. A partial update can still clear an individual field.
+        return all(key in data and not data[key] for key in ("first_name", "last_name", "username"))
+
+    @classmethod
+    def _keep_archived_identity(cls, data: dict[str, Any], update_set: dict[str, Any]) -> None:
+        # A deleted account also arrives without a phone. Keep the archived
+        # phone with the names; a snapshot that does carry a phone still sets it.
+        # The explicit flag comes from Telethon's User.deleted; the all-empty
+        # shape stays for callers that do not pass it.
+        if data.get("account_deleted") or cls._empty_user_identity(data):
+            for key in ("first_name", "last_name", "username"):
+                update_set.pop(key, None)
+            if not data.get("phone"):
+                update_set.pop("phone", None)
+
+    @staticmethod
+    def _record_account_deletion(data: dict[str, Any], values: dict[str, Any], update_set: dict[str, Any], column) -> None:
+        # account_deleted_at is set the first time a snapshot reports the
+        # account deleted, then never cleared and never moved: a later snapshot
+        # without the flag leaves it, and a later one with it keeps the first time.
+        if data.get("account_deleted"):
+            values["account_deleted_at"] = datetime.utcnow()
+            update_set["account_deleted_at"] = func.coalesce(column, values["account_deleted_at"])
+
     @retry_on_locked()
     async def upsert_chat(self, chat_data: dict[str, Any]) -> int:
         """Insert or update a chat record.
@@ -73,6 +100,7 @@ class SyncMixin:
                 "participants_count": chat_data.get("participants_count"),
                 "is_forum": chat_data.get("is_forum", 0),
                 "is_archived": chat_data.get("is_archived", 0),
+                "account_deleted_at": None,
                 "updated_at": datetime.utcnow(),
             }
 
@@ -95,6 +123,12 @@ class SyncMixin:
             ):
                 if field in chat_data:
                     update_set[field] = values[field]
+            # Only a private chat describes a person, so only a private chat can
+            # be the snapshot of a deleted Telegram account. A channel that
+            # dropped its public username is not one.
+            if chat_data.get("type") == "private":
+                self._keep_archived_identity(chat_data, update_set)
+                self._record_account_deletion(chat_data, values, update_set, Chat.account_deleted_at)
             # Every change of the recorded profile photo goes to avatar_history
             # (018), read before the upsert overwrites it. A missing chat row
             # counts as a stored None, so a new chat with no photo records nothing.
@@ -183,6 +217,25 @@ class SyncMixin:
         async with self.db_manager.async_session_factory() as session:
             return {row[0] for row in await session.execute(select(Chat.id))}
 
+    def _chat_search_match(self, chat, search: str):
+        """The one chat search predicate, shared by the list and the count.
+
+        Matches the title, the joined "first last" name and the username.
+        A leading @ on the query is optional for a username.
+        """
+        full_name = func.trim(func.coalesce(chat.first_name, "") + literal(" ") + func.coalesce(chat.last_name, ""))
+        handle = search.removeprefix("@") or search
+
+        def pattern(value: str) -> str:
+            escaped = value.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
+            return f"%{escaped}%"
+
+        return or_(
+            chat.title.ilike(pattern(search), escape="\\"),
+            full_name.ilike(pattern(search), escape="\\"),
+            chat.username.ilike(pattern(handle), escape="\\"),
+        )
+
     async def get_all_chats(
         self,
         limit: int = None,
@@ -197,7 +250,8 @@ class SyncMixin:
         Args:
             limit: Maximum number of chats to return
             offset: Offset for pagination
-            search: Optional search query (case-insensitive, matches title/first_name/last_name/username)
+            search: Optional search query (case-insensitive, matches the title, the joined
+                "first last" name and the username; a leading @ on the username is optional)
             archived: If True, only archived chats; if False, only non-archived; if None, all
             folder_id: If set, only chats in this folder
             folder_ids: If set, chats in any of these folders (union)
@@ -267,15 +321,7 @@ class SyncMixin:
 
             # Apply search filter if provided
             if search:
-                search_pattern = f"%{search}%"
-                stmt = stmt.where(
-                    or_(
-                        Chat.title.ilike(search_pattern),
-                        Chat.first_name.ilike(search_pattern),
-                        Chat.last_name.ilike(search_pattern),
-                        Chat.username.ilike(search_pattern),
-                    )
-                )
+                stmt = stmt.where(self._chat_search_match(Chat, search))
 
             # Order by last message date
             stmt = stmt.order_by(subq.c.last_message_date.is_(None), subq.c.last_message_date.desc())
@@ -300,6 +346,7 @@ class SyncMixin:
                     "avatar_photo_id": row.Chat.avatar_photo_id,
                     "is_forum": row.Chat.is_forum,
                     "is_archived": row.Chat.is_archived,
+                    "account_deleted_at": row.Chat.account_deleted_at,
                     "last_synced_message_id": row.Chat.last_synced_message_id,
                     "created_at": row.Chat.created_at,
                     "updated_at": row.Chat.updated_at,
@@ -338,15 +385,7 @@ class SyncMixin:
                 stmt = stmt.where(or_(Chat.is_archived == 0, Chat.is_archived.is_(None)))
 
             if search:
-                search_pattern = f"%{search}%"
-                stmt = stmt.where(
-                    or_(
-                        Chat.title.ilike(search_pattern),
-                        Chat.first_name.ilike(search_pattern),
-                        Chat.last_name.ilike(search_pattern),
-                        Chat.username.ilike(search_pattern),
-                    )
-                )
+                stmt = stmt.where(self._chat_search_match(Chat, search))
 
             result = await session.execute(stmt)
             return result.scalar() or 0
@@ -371,12 +410,20 @@ class SyncMixin:
                 "avatar_photo_id": chat.avatar_photo_id,
                 "is_forum": chat.is_forum,
                 "is_archived": chat.is_archived,
+                "account_deleted_at": chat.account_deleted_at,
             }
 
     # ========== User Operations ==========
 
     async def upsert_user(self, user_data: dict[str, Any]) -> None:
-        """Insert or update a user record."""
+        """Insert or update a user record.
+
+        A snapshot of a deleted Telegram account carries no first name, last
+        name or username. That snapshot keeps the archived identity instead of
+        erasing it; a snapshot that carries a phone still refreshes the phone.
+        ``account_deleted`` (Telethon's ``User.deleted``) keeps the identity too,
+        and sets ``account_deleted_at`` the first time it is true.
+        """
         from sqlalchemy.dialects.postgresql import insert as pg_insert
         from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
@@ -390,33 +437,27 @@ class SyncMixin:
                 "is_bot": 1 if user_data.get("is_bot") else 0,
                 "updated_at": datetime.utcnow(),
             }
+            # The deletion time must be in the inserted values before the
+            # statement is built, or a user first seen deleted is never stamped.
+            deletion_set: dict[str, Any] = {}
+            self._record_account_deletion(user_data, values, deletion_set, User.account_deleted_at)
 
             if self._is_sqlite:
                 stmt = sqlite_insert(User).values(**values)
-                stmt = stmt.on_conflict_do_update(
-                    index_elements=["id"],
-                    set_={
-                        "username": stmt.excluded.username,
-                        "first_name": stmt.excluded.first_name,
-                        "last_name": stmt.excluded.last_name,
-                        "phone": stmt.excluded.phone,
-                        "is_bot": stmt.excluded.is_bot,
-                        "updated_at": datetime.utcnow(),
-                    },
-                )
             else:
                 stmt = pg_insert(User).values(**values)
-                stmt = stmt.on_conflict_do_update(
-                    index_elements=["id"],
-                    set_={
-                        "username": stmt.excluded.username,
-                        "first_name": stmt.excluded.first_name,
-                        "last_name": stmt.excluded.last_name,
-                        "phone": stmt.excluded.phone,
-                        "is_bot": stmt.excluded.is_bot,
-                        "updated_at": datetime.utcnow(),
-                    },
-                )
+
+            update_set = {
+                "username": stmt.excluded.username,
+                "first_name": stmt.excluded.first_name,
+                "last_name": stmt.excluded.last_name,
+                "phone": stmt.excluded.phone,
+                "is_bot": stmt.excluded.is_bot,
+                "updated_at": datetime.utcnow(),
+            }
+            update_set.update(deletion_set)
+            self._keep_archived_identity(user_data, update_set)
+            stmt = stmt.on_conflict_do_update(index_elements=["id"], set_=update_set)
 
             await session.execute(stmt)
             await session.commit()
@@ -435,7 +476,27 @@ class SyncMixin:
                 "last_name": user.last_name,
                 "phone": user.phone,
                 "is_bot": user.is_bot,
+                "account_deleted_at": user.account_deleted_at,
             }
+
+    async def attach_sender_deletions(self, messages: list[dict[str, Any]]) -> None:
+        """Add ``sender_account_deleted_at`` to message rows, from the senders' rows.
+
+        The message queries that join the users table carry the field themselves.
+        This fills it in for rows whose query did not select it (the pinned
+        messages), so every message the API serves names a deleted sender the
+        same way.
+        """
+        sender_ids = {msg.get("sender_id") for msg in messages if msg.get("sender_id") is not None}
+        deletions: dict[int, datetime | None] = {}
+        if sender_ids:
+            async with self.db_manager.async_session_factory() as session:
+                rows = await session.execute(
+                    select(User.id, User.account_deleted_at).where(User.id.in_(sender_ids))
+                )
+                deletions = {row.id: row.account_deleted_at for row in rows}
+        for msg in messages:
+            msg["sender_account_deleted_at"] = deletions.get(msg.get("sender_id"))
 
     # ========== Sync Status Operations ==========
 
@@ -479,6 +540,51 @@ class SyncMixin:
                     },
                 )
 
+            await session.execute(stmt)
+            await session.commit()
+
+    async def get_full_sync_rotation(self) -> dict[int, tuple[int | None, datetime | None]]:
+        """``{chat_id: (full_sync_cursor, full_sync_completed_at)}`` for SYNC_DELETIONS_EDITS_OLDER_PER_RUN.
+
+        Every sync_status row; the caller keeps the chats its run backs up. A
+        chat with no row has never started a pass.
+        """
+        async with self.db_manager.async_session_factory() as session:
+            stmt = select(SyncStatus.chat_id, SyncStatus.full_sync_cursor, SyncStatus.full_sync_completed_at)
+            result = await session.execute(stmt)
+            return {row.chat_id: (row.full_sync_cursor, row.full_sync_completed_at) for row in result}
+
+    @retry_on_locked()
+    async def save_full_sync_progress(
+        self, chat_id: int, *, cursor: int | None, completed_at: datetime | None = None
+    ) -> None:
+        """Move the rotating full pass of one chat.
+
+        With ``completed_at`` None the pass is still running: ``cursor`` is the
+        lowest id it has checked, and the completion time stays as it is. With
+        ``completed_at`` set the pass reached the oldest message: it is recorded
+        and the cursor goes back to None, so the next pass starts at the top.
+        Upserts, so a chat archived before it had a sync_status row (an import)
+        gets one with the same zero counters a first backup would write; the
+        backup reads a zero last_message_id exactly like a missing row.
+        """
+        from sqlalchemy.dialects.postgresql import insert as pg_insert
+        from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+        async with self.db_manager.async_session_factory() as session:
+            values = {
+                "chat_id": chat_id,
+                "last_message_id": 0,
+                "message_count": 0,
+                "full_sync_cursor": None if completed_at is not None else cursor,
+                "full_sync_completed_at": completed_at,
+            }
+            insert = sqlite_insert if self._is_sqlite else pg_insert
+            stmt = insert(SyncStatus).values(**values)
+            set_ = {"full_sync_cursor": stmt.excluded.full_sync_cursor}
+            if completed_at is not None:
+                set_["full_sync_completed_at"] = stmt.excluded.full_sync_completed_at
+            stmt = stmt.on_conflict_do_update(index_elements=["chat_id"], set_=set_)
             await session.execute(stmt)
             await session.commit()
 
