@@ -312,20 +312,36 @@ class TelegramConnection:
             try:
                 if not self._client.is_connected():
                     logger.warning("Connection lost, reconnecting...")
+                    if getattr(self.config, "enable_listener", False) is not True:
+                        # After Telethon gives up reconnecting (a long network
+                        # outage), reconnecting the same client restarts its
+                        # update loop on stale update state. That loop can fail
+                        # on its first difference and disconnect the client
+                        # again, which fails the whole run. A fresh client loads
+                        # its state from the session file, as a restart does.
+                        # With the listener on, the handlers live on this client,
+                        # so it is reconnected in place instead.
+                        await self._rebuild_client_locked()
+                        logger.info("Reconnected")
+                        return self._client
                     await self._client.connect()
                     self._me = await _call_with_flood_retry(self._client.get_me)
                     logger.info("Reconnected")
             except Exception as e:
                 logger.warning(f"Connection check failed: {e}, reconnecting...")
-                self._connected = False
-                if self._client:
-                    try:
-                        await self._client.disconnect()
-                    except Exception:
-                        pass
-                await self._connect_locked()
+                await self._rebuild_client_locked()
 
             return self._client
+
+    async def _rebuild_client_locked(self) -> TelegramClient:
+        """Drop the current client and connect a new one. Caller holds ``_connect_lock``."""
+        self._connected = False
+        if self._client:
+            try:
+                await self._client.disconnect()
+            except Exception:
+                pass
+        return await self._connect_locked()
 
     async def __aenter__(self) -> TelegramConnection:
         """Async context manager entry."""

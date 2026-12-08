@@ -4,6 +4,20 @@ All notable changes to this project are documented here.
 
 For upgrade instructions, see [Upgrading](#upgrading) at the bottom.
 
+## [8.3.1] - 2026-12-08
+
+### Fixed
+- **A network outage no longer costs the next backup run.** After an outage long
+  enough for Telethon to stop reconnecting on its own (about five minutes), the
+  next run reconnected the same client, Telethon's update loop failed on its
+  first difference ("Should not be applying the difference...") and dropped the
+  client again, so the run failed. A lost connection now gets a fresh client,
+  which loads its state from the session file as a restart does. With the
+  listener on, the client is still reconnected in place, because the listener's
+  handlers live on it.
+- Gap-fill after a backup uses the current client, not the one the run started
+  with, so it still works when the run replaced the client part-way.
+
 ## [8.3.0] - 2026-12-08
 
 ### Added

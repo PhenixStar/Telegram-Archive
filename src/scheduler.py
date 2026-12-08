@@ -122,6 +122,7 @@ class BackupScheduler:
         try:
             from .db.adapter import DatabaseAdapter
             from .db.base import DatabaseManager
+
             db_manager = DatabaseManager()
             await db_manager.init()
             self._db = DatabaseAdapter(db_manager)
@@ -157,7 +158,7 @@ class BackupScheduler:
                     now = datetime.utcnow()
                     beat_naive = last_beat.replace(tzinfo=None)
                     viewer_active = (now - beat_naive) < timedelta(seconds=VIEWER_HEARTBEAT_FRESHNESS)
-                except (ValueError, TypeError):
+                except ValueError, TypeError:
                     pass
 
             # Determine target schedule
@@ -244,7 +245,10 @@ class BackupScheduler:
                     from .telegram_backup import run_fill_gaps
 
                     logger.info("Running post-backup gap-fill...")
-                    result = await run_fill_gaps(self.config, client=client, connection=self._connection)
+                    # A mid-run heal may have replaced the client; use the current one.
+                    result = await run_fill_gaps(
+                        self.config, client=self._connection.client, connection=self._connection
+                    )
                     if result.get("errors", 0) > 0:
                         gap_fill_ok = False
                         logger.warning(

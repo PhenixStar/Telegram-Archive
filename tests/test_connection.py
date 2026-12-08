@@ -615,9 +615,11 @@ async def test_ensure_connected_checks_alive_connection():
 
 
 @pytest.mark.asyncio
-async def test_ensure_connected_reconnects_when_connection_lost():
-    """ensure_connected() reconnects when client.is_connected() returns False."""
+async def test_ensure_connected_reconnects_in_place_when_listener_is_on():
+    """With the listener on, its handlers live on the client, so a lost
+    connection is reconnected on the same client."""
     config = MagicMock()
+    config.enable_listener = True
     conn = TelegramConnection(config)
     mock_client = AsyncMock()
     mock_client.is_connected = MagicMock(return_value=False)
@@ -631,6 +633,35 @@ async def test_ensure_connected_reconnects_when_connection_lost():
     mock_client.connect.assert_awaited_once()
     mock_client.get_me.assert_awaited_once()
     assert conn._me is mock_me
+
+
+@pytest.mark.asyncio
+async def test_ensure_connected_builds_a_new_client_when_connection_lost():
+    """Without the listener, a lost connection gets a fresh client: the old one
+    is disconnected and never reconnected, so its stale update state is dropped."""
+    config = MagicMock()
+    config.enable_listener = False
+    conn = TelegramConnection(config)
+    old_client = AsyncMock()
+    old_client.is_connected = MagicMock(return_value=False)
+    conn._client = old_client
+    conn._connected = True
+    new_client = AsyncMock()
+
+    async def fake_connect():
+        assert conn._connected is False
+        conn._client = new_client
+        conn._connected = True
+        return new_client
+
+    with patch.object(conn, "_connect_locked", side_effect=fake_connect) as mock_connect:
+        result = await conn.ensure_connected()
+
+    assert result is new_client
+    assert conn.client is new_client
+    mock_connect.assert_awaited_once()
+    old_client.connect.assert_not_awaited()
+    old_client.disconnect.assert_awaited_once()
 
 
 @pytest.mark.asyncio
