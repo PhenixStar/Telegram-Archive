@@ -4,6 +4,25 @@ All notable changes to this project are documented here.
 
 For upgrade instructions, see [Upgrading](#upgrading) at the bottom.
 
+## [8.3.0] - 2026-12-08
+
+### Added
+- **Interface language** (upstream #663, owner request: the skeleton): a picker
+  in Settings, Appearance with a "System language" reset. The viewer follows the
+  browser's language, remembers a picked one in the browser, and falls back to
+  English for any missing text. Ships upstream's reviewed Spanish, Simplified
+  Chinese and Traditional Chinese dictionaries under `static/i18n/`. Text the
+  fork shares with upstream (201 strings) is translated; the fork's own screens
+  go through `t()` and show English until translated (489 strings, listed in
+  `en.json`). Archived content is never translated: messages, transcripts, chat
+  and folder titles, sender names, file names and search snippets.
+- Adding a language needs one JSON file in `src/web/static/i18n/` and one entry
+  in `languages.json`.
+
+### Not ported
+- Upstream's move of dates and the calendar from moment to `Intl`, and some
+  composite sentences and error strings that are still plain English.
+
 ## [8.2.0] - 2026-12-08
 
 Upstream port, v9.8.0 to v9.13.0. **Schema change:** migrations 029 and 030 run
