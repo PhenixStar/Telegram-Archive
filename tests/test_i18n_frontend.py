@@ -6,11 +6,12 @@ mistake in that block fails here and not only in a browser.
 """
 
 import hashlib
+import html as html_entities
 import json
 import re
 
 import pytest
-from frontend_node_harness import INDEX_HTML, NODE, block, const_function, run_node
+from frontend_node_harness import INDEX_HTML, NODE, _balanced_end, block, const_function, run_node
 
 I18N_ROOT = INDEX_HTML.parent.parent / "static" / "i18n"
 VUE_JS = INDEX_HTML.parent.parent / "static" / "vendor" / "vue" / "vue.global.prod.js"
@@ -118,19 +119,80 @@ def test_spanish_corrections_from_review() -> None:
 
 
 def _translation_keys(html: str) -> set[str]:
-    """Every literal key passed to t() or as the forms of plural() in the template."""
+    """Every literal key passed to t() or as the forms of plural() in the template.
+
+    Entities are decoded, as the browser decodes them in an attribute before Vue reads it.
+    """
     keys = set()
     literal = r"'((?:[^'\\]|\\.)*)'|\"((?:[^\"\\]|\\.)*)\""
     for match in re.finditer(r"\bt\(\s*(?:" + literal + r")\s*[,)]", html):
         raw = match.group(1) if match.group(1) is not None else match.group(2)
-        keys.add(re.sub(r"\\(.)", r"\1", raw))
+        keys.add(html_entities.unescape(re.sub(r"\\(.)", r"\1", raw)))
     for match in re.finditer(
         r"\bplural\([^,()]+(?:\([^()]*\))?[^,()]*,\s*(?:" + literal + r")\s*,\s*(?:" + literal + r")\s*\)", html
     ):
         for raw in match.groups():
             if raw is not None:
-                keys.add(re.sub(r"\\(.)", r"\1", raw))
+                keys.add(html_entities.unescape(re.sub(r"\\(.)", r"\1", raw)))
     return keys
+
+
+# Constant lists whose labels the template shows through t(row.label) (or that a helper
+# returns through t()): their English values are keys too, though no literal t() call names them.
+LABEL_LISTS = (
+    "themePresets",
+    "highlightPresets",
+    "aiSortOptions",
+    "aiFilterOptions",
+    "tagTabs",
+    "EXPORT_MEDIA_KINDS",
+    "EXTENDED_MEDIA_KINDS",
+)
+LABEL_MAPS = ("DELETED_KIND", "CHANGE_KIND_LABELS")
+INLINE_LISTS = ('v-for="feat in [', 'v-for="preset in [')
+
+
+def _constant_labels(html: str) -> set[str]:
+    labels = set()
+    for name in LABEL_LISTS:
+        start = html.index(f"const {name} = [")
+        body = html[start : _balanced_end(html, start + len(f"const {name} = "), "[", "]")]
+        found = re.findall(r"\blabel: '([^']+)'", body)
+        assert found, name
+        labels.update(found)
+    for name in LABEL_MAPS:
+        start = html.index(f"const {name} = {{")
+        body = html[start : _balanced_end(html, start + len(f"const {name} = "), "{", "}")]
+        found = re.findall(r":\s*'([^']+)'", body)
+        assert found, name
+        labels.update(found)
+    for marker in INLINE_LISTS:
+        start = html.index(marker)
+        body = html[start : html.index(']"', start)]
+        found = re.findall(r"\b(?:label|desc):\s*'([^']+)'", body)
+        assert found, marker
+        labels.update(found)
+    return labels
+
+
+def test_constant_labels_shown_through_t_are_in_en_json() -> None:
+    html = _html()
+    for site in (
+        "{{ t(preset.label) }}",
+        "{{ t(feat.label) }}",
+        "{{ t(opt.label) }}",
+        "{{ t(f.label) }}",
+        "{{ t(preset.desc) }}",
+        "{{ t(tab.label) }}",
+        "{{ t(kind.label) }}",
+        "{{ t(getExtendedMedia(msg).label) }}",
+        "t(DELETED_KIND[msg.media?.type] || 'Deleted message')",
+        "t(CHANGE_KIND_LABELS[kind])",
+    ):
+        assert site in html, site
+    en = _load("en")
+    missing = sorted(label for label in _constant_labels(html) if label not in en)
+    assert not missing, f"labels missing from en.json: {missing[:10]}"
 
 
 def test_every_translation_key_in_the_template_is_in_en_json() -> None:

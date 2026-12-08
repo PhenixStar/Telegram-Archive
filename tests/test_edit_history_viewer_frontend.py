@@ -284,7 +284,7 @@ def test_the_template_draws_the_pencil_the_peek_and_the_filter():
     assert '@click.stop="onEditMarkClick(msg)"' in HTML
     assert '@pointerdown="onEditMarkPointerDown(msg, $event)"' in HTML
     assert 'class="edit-peek" role="tooltip"' in HTML
-    assert "See all {{ editPeekVersionCount }} versions" in HTML
+    assert "{{ t('See all {count} versions', { count: editPeekVersionCount ?? '' }) }}" in HTML
     assert 'v-for="entry in versionEntries"' in HTML
     assert 'v-html="entry.html"' in HTML
     assert 'v-if="editedOnly" class="flex items-center gap-2.5' in HTML
