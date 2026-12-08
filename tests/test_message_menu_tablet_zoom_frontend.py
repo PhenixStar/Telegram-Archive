@@ -107,13 +107,13 @@ assert.equal(contextMenu.visible, true);
 assert.equal(contextMenu.title, 'Test User');
 assert.equal(contextMenu.subtitle, 'Jan 1, 2026 10:00');
 const labels = contextMenu.items.map(i => i.label);
-assert.deepEqual(labels, ['Copy Text', 'Copy Link', 'Edit History']);
+assert.deepEqual(labels, ['Copy text', 'Copy Link', 'Edit history']);
 contextMenu.items[2].action();
 assert.deepEqual(VERSIONS, [5]);
 assert.equal(contextMenu.visible, false);
 
 openContextMenu(event(), 'message', { id: 6, chat_id: 1 });
-assert.ok(!contextMenu.items.some(i => i.label === 'Edit History'), 'an unedited message has no history');
+assert.ok(!contextMenu.items.some(i => i.label === 'Edit history'), 'an unedited message has no history');
 assert.equal(contextMenu.title, 'Message');
 """
         )

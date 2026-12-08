@@ -1526,7 +1526,7 @@
                     <!-- Token login -->
                     <template v-else>
                         <div>
-                            <label class="block text-[11px] font-medium mb-1" style="color: rgba(255,255,255,0.4);">{{ t('Share Token') }}</label>
+                            <label class="block text-[11px] font-medium mb-1" style="color: rgba(255,255,255,0.4);">{{ t('Share token') }}</label>
                             <input v-model="tokenInput" type="text" autocomplete="off"
                                 :placeholder="t('Paste your share token')"
                                 class="login-input w-full text-white placeholder-white/20 rounded-xl px-4 py-2.5 text-sm focus:outline-none font-mono">
@@ -1776,7 +1776,7 @@
                                 <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
                                 <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
                             </svg>
-                            <span class="text-sm">{{ t('Loading topics...') }}</span>
+                            <span class="text-sm">{{ t('Loading topics…') }}</span>
                         </div>
                         
                         <!-- Topic list -->
@@ -2095,7 +2095,7 @@
                                         <input v-model="messageSearchQuery"
                                             @keydown.enter.prevent="onHeaderSearchEnter($event)"
                                             @keydown.escape.prevent="clearHeaderSearch"
-                                            type="text" :placeholder="t('Search...')"
+                                            type="text" :placeholder="t('Search')"
                                             class="w-full rounded-lg pl-8 sm:pl-10 pr-2 sm:pr-4 py-1.5 sm:py-2 text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 border"
                                             style="background: color-mix(in srgb, var(--tg-sidebar) 85%, black); border-color: color-mix(in srgb, var(--tg-border) 65%, black); color: var(--tg-text);">
                                         <svg class="w-3.5 h-3.5 sm:w-4 sm:h-4 text-gray-400 absolute left-2 sm:left-3 top-2 sm:top-2.5" fill="none"
@@ -2170,7 +2170,7 @@
                             <div class="relative shrink-0 md:hidden">
                                 <button @click="showExportMenu = !showExportMenu"
                                     class="p-1.5 sm:p-2 text-gray-400 hover:text-white rounded-lg hover:bg-white/10 transition-colors"
-                                    :title="t('Export Chat')">
+                                    :title="t('Export chat')">
                                     <svg class="w-4 h-4 sm:w-5 sm:h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
                                             d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"></path>
@@ -2253,7 +2253,7 @@
                         <div class="flex-1 min-w-0 cursor-pointer hover:bg-white/5 -my-1 py-1 px-1 rounded transition-colors"
                             @click="handlePinnedClick">
                             <div class="text-xs text-blue-400 font-semibold mb-0.5 flex items-center gap-2">
-                                <span>{{ t('Pinned Message') }}</span>
+                                <span>{{ t('Pinned message') }}</span>
                                 <span v-if="pinnedMessages.length > 1" class="text-tg-muted font-normal">
                                     ({{ currentPinnedIndex + 1 }} of {{ pinnedMessages.length }})
                                 </span>
@@ -2509,7 +2509,7 @@
                                 style="color: var(--tg-accent);">{{ t('Show as List') }}</button>
                         </template>
                         <button v-else type="button" @click="showHitWalkInChat" class="px-2 py-1 rounded-full hover:bg-white/10"
-                            style="color: var(--tg-accent);">{{ t('Show in Chat') }}</button>
+                            style="color: var(--tg-accent);">{{ t('Show in chat') }}</button>
                         <button type="button" @click="closeHitWalk" class="p-1.5 rounded-full hover:bg-white/10"
                             :aria-label="t('Close search results')" :title="t('Close')"><i class="fas fa-times"></i></button>
                     </div>
@@ -3267,7 +3267,7 @@
                     class="w-11 h-11 flex items-center justify-center rounded-lg hover:bg-white/10 transition-colors focus-visible:ring-2 focus-visible:ring-blue-500"
                     :style="rightDockOpen && rightDockMode === 'profile' ? 'color: var(--tg-accent);' : 'color: var(--tg-muted);'"
                     :aria-pressed="rightDockOpen && rightDockMode === 'profile'"
-                    :title="t('Chat Info')">
+                    :title="t('Chat info')">
                     <i class="fas fa-info-circle"></i>
                 </button>
                 <button @click="onToolClick('timeline')"
@@ -3289,7 +3289,7 @@
                         class="w-11 h-11 flex items-center justify-center rounded-lg hover:bg-white/10 transition-colors focus-visible:ring-2 focus-visible:ring-blue-500"
                         :style="showExportMenu ? 'color: var(--tg-accent);' : 'color: var(--tg-muted);'"
                         aria-haspopup="true" :aria-expanded="showExportMenu"
-                        :title="t('Export Chat')">
+                        :title="t('Export chat')">
                         <i class="fas fa-download"></i>
                     </button>
                     <div v-if="showExportMenu" class="absolute left-full top-0 ml-1 z-50 bg-gray-800 border border-gray-600 rounded-lg shadow-xl py-1 min-w-[120px]">
@@ -3478,7 +3478,7 @@
                 <template v-else-if="rightDockMode === 'profile'">
                     <div class="flex items-center gap-3 px-4 py-3 border-b" style="border-color: var(--tg-border);">
                         <button @click="rightDockOpen = false" class="text-tg-muted hover:text-white" :aria-label="t('Close panel')"><i class="fas fa-times"></i></button>
-                        <span class="font-semibold text-white text-sm flex-1">{{ t('Chat Info') }}</span>
+                        <span class="font-semibold text-white text-sm flex-1">{{ t('Chat info') }}</span>
                     </div>
                     <div class="flex-1 overflow-y-auto">
                         <div class="flex flex-col items-center py-6 px-4">
@@ -3628,7 +3628,7 @@
             <section ref="datePickerDialog" role="dialog" aria-modal="true" aria-labelledby="date-picker-title"
                 class="date-picker-dialog my-auto bg-tg-sidebar rounded-2xl shadow-2xl p-6 w-full max-w-md border border-[color:var(--tg-border)]">
                 <div class="flex items-center justify-between mb-4">
-                    <h3 id="date-picker-title" class="text-xl font-bold text-white">{{ t('Jump to Date') }}</h3>
+                    <h3 id="date-picker-title" class="text-xl font-bold text-white">{{ t('Jump to date') }}</h3>
                     <button type="button" @click="closeDatePicker"
                         :aria-label="t('Close date picker')"
                         class="text-gray-400 hover:text-white transition-colors p-1 focus:outline-none focus:ring-2 focus:ring-blue-400 rounded">
@@ -3743,7 +3743,7 @@
                 <div class="flex-1 overflow-y-auto">
                     <div v-if="isMessageVersionsLoading(versionsMessage)" role="status" aria-live="polite" class="flex items-center gap-2 text-sm text-tg-muted p-4">
                         <div class="loading-spinner"></div>
-                        <span>{{ t('Loading the edit history...') }}</span>
+                        <span>{{ t('Loading the edit history') }}</span>
                     </div>
 
                     <div v-else-if="getMessageVersionsError(versionsMessage)"
@@ -4946,7 +4946,7 @@
                                 </div>
                                 <div class="mt-3">
                                     <label class="text-xs block mb-1" style="color: var(--tg-muted);">{{ t('Allowed Chats (none selected = access to all chats)') }}</label>
-                                    <input v-model="adminChatFilter" type="text" :placeholder="t('Filter chats...')"
+                                    <input v-model="adminChatFilter" type="text" :placeholder="t('Filter chats')"
                                         class="w-full rounded px-3 py-1.5 text-xs mb-2 focus:outline-none focus:ring-1 focus:ring-blue-500"
                                         style="background: var(--tg-sidebar); color: var(--tg-text); border: 1px solid var(--tg-border);"
                                         autocomplete="off" spellcheck="false">
@@ -4993,7 +4993,7 @@
                                     <button @click="editViewer(viewer)" class="p-1 hover:text-blue-400" style="color: var(--tg-muted);"><i class="fas fa-edit"></i></button>
                                     <button @click="deleteViewer(viewer)" class="p-1 hover:text-red-400" style="color: var(--tg-muted);"><i class="fas fa-trash"></i></button>
                                 </div>
-                                <div v-if="adminViewers.length === 0" class="text-sm text-center py-4" style="color: var(--tg-muted);">{{ t('No viewer accounts yet') }}</div>
+                                <div v-if="adminViewers.length === 0" class="text-sm text-center py-4" style="color: var(--tg-muted);">{{ t('No viewer accounts yet.') }}</div>
                             </div>
                         </div>
                         <!-- Share Tokens Tab -->
@@ -5088,7 +5088,7 @@
                                         <div class="space-y-2">
                                             <input v-model="editTokenForm.label" :placeholder="t('Label')" class="w-full rounded px-3 py-1.5 text-sm" style="background: var(--tg-sidebar); color: var(--tg-text); border: 1px solid var(--tg-border);" />
                                             <div>
-                                                <label class="text-xs block mb-1" style="color: var(--tg-muted);">{{ t('Allowed Chats') }}</label>
+                                                <label class="text-xs block mb-1" style="color: var(--tg-muted);">{{ t('Allowed chats') }}</label>
                                                 <!-- Chat search filter (same as create form) -->
                                                 <div class="relative mb-1.5">
                                                     <input v-model="tokenChatSearch" type="text" :placeholder="t('Search chats...')"
@@ -5120,7 +5120,7 @@
                                         </div>
                                     </div>
                                 </div>
-                                <div v-if="adminTokens.length === 0" class="text-sm text-center py-4" style="color: var(--tg-muted);">{{ t('No share tokens yet') }}</div>
+                                <div v-if="adminTokens.length === 0" class="text-sm text-center py-4" style="color: var(--tg-muted);">{{ t('No share tokens yet.') }}</div>
                             </div>
                         </div>
                         <!-- Audit Log Tab -->
@@ -6674,17 +6674,17 @@
                 // The actions of one message, in the order the menu shows them.
                 const messageMenuItems = (data) => {
                     const items = []
-                    if (data.text) items.push({ label: t('Copy Text'), icon: 'fa-copy', action: () => copyToClipboard(data.text) })
+                    if (data.text) items.push({ label: t('Copy text'), icon: 'fa-copy', action: () => copyToClipboard(data.text) })
                     items.push({ label: t('Copy Link'), icon: 'fa-link', action: () => {
                         const url = withAccount(`${window.location.origin}/chat/${data.chat_id}?msg=${data.id}`)
                         copyToClipboard(url)
                     }})
                     if (data.reply_to_msg_id) items.push({ label: t('Jump to Reply'), icon: 'fa-reply', action: () => { closeContextMenu(); jumpToReply(data.reply_to_msg_id) }})
                     if (data.media?.file_path) {
-                        items.push({ label: t('Open Media'), icon: 'fa-image', action: () => { closeContextMenu(); openMedia(data) }})
+                        items.push({ label: t('Open media'), icon: 'fa-image', action: () => { closeContextMenu(); openMedia(data) }})
                         if (!noDownload.value) items.push({ label: t('Download'), icon: 'fa-download', action: () => { window.open(getMediaUrl(data) + '?download=1', '_blank') }})
                     }
-                    if (editedCount(data) > 0) items.push({ label: t('Edit History'), icon: 'fa-history', action: () => {
+                    if (editedCount(data) > 0) items.push({ label: t('Edit history'), icon: 'fa-history', action: () => {
                         closeContextMenu()
                         if (!isVersionsPanelOpenFor(data)) toggleMessageVersions(data)
                     }})
@@ -6745,7 +6745,7 @@
                     } else if (type === 'image-in-message') {
                         // Phase 2: Inline media context menu (photos + videos)
                         const isVideo = data.media?.type === 'video'
-                        items.push({ label: isVideo ? t('Play Video') : t('View Full Size'), icon: isVideo ? 'fa-play' : 'fa-expand', action: () => { closeContextMenu(); openMedia(data) }})
+                        items.push({ label: isVideo ? t('Play video') : t('View Full Size'), icon: isVideo ? 'fa-play' : 'fa-expand', action: () => { closeContextMenu(); openMedia(data) }})
                         if (canTranscribe(data)) items.push({ label: t('Transcribe'), icon: 'fa-language', action: () => { closeContextMenu(); transcribeOneVoiceNote(data) }})
                         if (!noDownload.value) items.push({ label: isVideo ? t('Download Video') : t('Download Image'), icon: 'fa-download', action: () => window.open(getMediaUrl(data) + '?download=1', '_blank') })
                         items.push({ label: t('Open in New Tab'), icon: 'fa-external-link-alt', action: () => window.open(getMediaUrl(data), '_blank') })
@@ -6777,7 +6777,7 @@
                             items.push({ label: t('Download'), icon: 'fa-download', action: () => window.open(getMediaUrl(data) + '?download=1', '_blank') })
                         }
                         if (data.ocr_text) items.push({ label: t('Copy Transcript'), icon: 'fa-copy', action: () => copyToClipboard(data.ocr_text.replace(/^\[Voice.*?\]\s*/, '')) })
-                        if (data.text) items.push({ label: t('Copy Text'), icon: 'fa-copy', action: () => copyToClipboard(data.text) })
+                        if (data.text) items.push({ label: t('Copy text'), icon: 'fa-copy', action: () => copyToClipboard(data.text) })
                     } else if (type === 'lightbox') {
                         if (!noDownload.value) items.push({ label: t('Download'), icon: 'fa-download', action: () => { window.open(getMediaUrl(data) + '?download=1', '_blank') }})
                         items.push({ label: t('Open in New Tab'), icon: 'fa-external-link-alt', action: () => { window.open(getMediaUrl(data), '_blank') }})
@@ -7272,8 +7272,8 @@
                 // Tabs mirror the official Telegram apps, mapped onto an archive:
                 // This Chat / My Messages (the archive owner's outgoing side) / All Chats.
                 const tagTabs = [
-                    { key: 'chat', label: 'This Chat' },
-                    { key: 'mine', label: 'My Messages' },
+                    { key: 'chat', label: 'This chat' },
+                    { key: 'mine', label: 'My messages' },
                     { key: 'all', label: 'All Chats' },
                 ]
                 const tagView = ref(null)

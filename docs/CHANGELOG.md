@@ -4,6 +4,16 @@ All notable changes to this project are documented here.
 
 For upgrade instructions, see [Upgrading](#upgrading) at the bottom.
 
+## [8.3.3] - 2026-12-08
+
+### Changed
+- 19 viewer labels now use upstream's exact English spelling, so they pick up
+  the Spanish and Chinese translations (owner request). Only capitalisation or
+  punctuation changes in English, for example "Copy Text" is now "Copy text",
+  "Export Chat" is "Export chat", and the "Search..." placeholder is "Search".
+  Not changed, because the wording or an emoji differs: "deletion noticed",
+  "Updated: {time}", "was added,", "was removed." and the three emoji tab names.
+
 ## [8.3.2] - 2026-12-08
 
 ### Fixed
