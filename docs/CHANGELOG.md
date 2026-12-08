@@ -4,6 +4,64 @@ All notable changes to this project are documented here.
 
 For upgrade instructions, see [Upgrading](#upgrading) at the bottom.
 
+## [8.2.0] - 2026-12-08
+
+Upstream port, v9.8.0 to v9.13.0. **Schema change:** migrations 029 and 030 run
+in the backup container (two nullable columns each, no table rewrite). Start the
+backup container before the viewer.
+
+### Added
+- **Deleted accounts keep their names and are marked** (upstream #636, #637):
+  a snapshot of a deleted Telegram account no longer erases the archived names,
+  username and phone. `chats.account_deleted_at` and `users.account_deleted_at`
+  (migration 029) record when the archive first saw the deletion; the viewer
+  shows a "Deleted account" tag in the chat list, in search hits and beside a
+  deleted sender. The importer fills a person's name only when the archive has
+  none, and takes a renamed group's title.
+- **Chat search by full name or @handle** (upstream #636): the chat list and its
+  count share one predicate that matches the joined first and last name and
+  accepts a leading `@`.
+- **Re-check older messages a slice per run** (upstream #642):
+  `SYNC_DELETIONS_EDITS_OLDER_PER_RUN=N` spreads the full edit and deletion check
+  over many runs (migration 030: `sync_status.full_sync_cursor`,
+  `full_sync_completed_at`). Inert unless `SYNC_DELETIONS_EDITS=true` and
+  `SYNC_DELETIONS_EDITS_DAYS` is above 0; default `0`. Fork difference: a lost
+  connection or a dead session stops the rotation with its cursor unmoved.
+- **Search counts and step-through** (upstream #656): a chat search shows
+  "3 of 704" and steps through every hit in its chat, with "Show as List" for the
+  hit list; tag view totals; stepping through the sidebar's message results.
+  New `GET /api/chats/{id}/messages/search-count`; `/api/tags` returns `total`.
+- **Message menu, tablet layout, picture zoom** (upstream #655): the menu shows
+  the sender and date, opens edit history, and is a bottom sheet on a phone; the
+  right dock lies over the chat between 768 and 1023 px; pictures zoom with the
+  wheel, pinch, double-click and + - 0.
+- **Phone Back closes the open view** (upstream #650) instead of leaving the archive.
+- **Shared message links** (upstream #645) land on their message, centered, in
+  forum topics too, and survive single sign-on.
+
+### Changed
+- **One 320px thumbnail cache** (upstream #659): photos and video stills are
+  served from `.thumbs/320`; `/media/thumb/200` and `/400` stay as aliases. After
+  a download the backup stores Telegram's own video thumbnail, with an ffmpeg
+  frame as fallback. Existing 400px video stills are downscaled on first view;
+  photo thumbnails are made again at 320 on first view. The old `.thumbs/200`
+  and `.thumbs/400` folders are no longer read and can be deleted.
+- **Archived Chats row** (upstream #649, #658) stays reachable when the main
+  list is empty and stays true during a session; a blank search can page.
+- **Dependencies** (upstream #639, #648, #664): Telethon 1.46.0, FastAPI 0.165,
+  Starlette 1.10, httpx 0.29, uvicorn 0.56, alembic 1.20, pydantic 2.14,
+  cryptography 51, filelock 4.3.
+
+### Fixed
+- Newer pages of a forum topic no longer pull in other topics' messages.
+- `/api/search` without an index reports the count of every hit, not the page length.
+
+### Not ported
+- #663 Spanish and Chinese interface (owner decision pending), #638 (same checks,
+  rewritten for a code scanner the fork does not run), #632 (the lock already
+  holds a later opentelemetry-api), #660 docs visit counter, #634 Python 3.15
+  base image.
+
 ## [8.1.1] - 2026-11-26
 
 ### Changed
