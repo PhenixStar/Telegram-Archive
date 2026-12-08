@@ -21,7 +21,7 @@ const windowWidth = ref(1280);
 const selectedChat = ref({ id: 9 });
 const navStack = ref([{ type: 'chatList', filter: 'all' }]);
 const currentNav = computed(() => navStack.value[navStack.value.length - 1]);
-const chats = ref([{ id: 9, title: 'Test Chat 1' }, { id: 4, title: 'Test Chat 2' }]);
+const chats = ref([{ id: 9, title: 'Test Chat 1' }, { id: 4, title: 'Test Chat 2' }, { id: 6, title: 'Test Forum', is_forum: true }]);
 const messages = ref([]);
 const sortedMessages = computed(() => [...messages.value].sort((a, b) => b.id - a.id));
 const hasMore = ref(true), hasMoreNewer = ref(false), contextMode = ref(false), page = ref(0), loading = ref(false);
@@ -35,7 +35,7 @@ const SCROLLS = [];
 const scrollToMessage = async (id) => { SCROLLS.push(id); return true; };
 const PICKS = [];
 let walkPickingSeen = [];
-const selectChat = async (chat, opts) => { PICKS.push([chat.id, opts.targetMsgId]); walkPickingSeen.push(walkPicking); selectedChat.value = chat; };
+const selectChat = async (chat, opts = {}) => { PICKS.push([chat.id, opts.targetMsgId]); walkPickingSeen.push(walkPicking); selectedChat.value = chat; };
 const messageSearchQuery = ref('');
 const lastSearchedQuery = ref('');
 const searchMatchIndex = ref(-1);
@@ -52,10 +52,15 @@ const OPENED_TAGS = [];
 const openTagView = (tag) => { OPENED_TAGS.push(tag); tagView.value = { tag, tab: 'chat' }; };
 const setTagTab = (tab) => { tagView.value.tab = tab; };
 let LIST_RUNS = [];
-const searchMessages = async () => { LIST_RUNS.push('header'); lastSearchedQuery.value = messageSearchQuery.value; };
+const reloadMessageList = async () => { contextMode.value = false; hasMoreNewer.value = false; LIST_RUNS.push('header'); lastSearchedQuery.value = messageSearchQuery.value; };
 const showOverlayHitList = async (q) => { LIST_RUNS.push('overlay:' + q); };
 const navigateSearchMatch = (dir) => LIST_RUNS.push('step:' + dir);
 const clearHeaderSearch = () => { CALLS.push('clearHeader'); endHitWalk(); };
+const loadMessages = async () => { CALLS.push('load'); messages.value = [row(900), row(899)]; };
+const scrollToBottom = () => CALLS.push('bottom');
+const topics = ref([{ id: 1, title: 'General' }, { id: 7, title: 'Releases' }]);
+const TOPIC_PICKS = [];
+const selectTopic = async (chat, topic, opts) => { TOPIC_PICKS.push([chat.id, topic.id, opts.targetRow.id]); walkPickingSeen.push(walkPicking); navStack.value = [navStack.value[0], { type: 'chat', chatId: chat.id, topicId: topic.id }]; };
 const clearMsgSearch = () => { CALLS.push('clearOverlay'); endHitWalk(); };
 const closeChat = () => { selectedChat.value = null; };
 const onSearchInput = () => CALLS.push('sidebarSearch:' + searchQuery.value);
@@ -315,3 +320,99 @@ def test_the_template_wires_the_walk() -> None:
     load = html[html.index("const loadMessages = async () => {") :][:3500]
     assert "const listQuery = listSearchText()" in load
     assert "messageSearchQuery.value" not in load
+
+
+def test_a_forum_hit_lands_inside_its_topic() -> None:
+    run_node(
+        _script(
+            """
+const view = { tag: '#tag', tab: 'all', results: [row(30, { chat_id: 6, reply_to_top_id: 7 }), row(29, { chat_id: 6 })], offset: 2, has_more: false, total: 2, total_capped: false };
+await startTagWalk(view, 0);
+assert.deepEqual(PICKS, [[6, undefined]], 'the forum opens on its topic list');
+assert.deepEqual(TOPIC_PICKS, [[6, 7, 30]], 'then the topic that holds the hit, around it');
+assert.deepEqual(walkPickingSeen, [true, true], 'both picks are made by the walk itself');
+// A sidebar row carries no topic: the context endpoint names it (General here).
+await stepHitWalk(1);
+assert.equal(TOPIC_PICKS[1][1], 1);
+"""
+        )
+    )
+
+
+def test_closing_a_walk_shown_in_context_brings_the_live_chat_back() -> None:
+    run_node(
+        _script(
+            """
+CHAT_HITS = [500, 499]; COUNT = 2;
+await startChatWalk('hello', 'overlay');
+assert.equal(contextMode.value, true, 'the hit window is a context window');
+CALLS.length = 0;
+await backToLiveChat();
+assert.equal(contextMode.value, false);
+assert.equal(hasMoreNewer.value, false);
+assert.deepEqual(CALLS, ['load', 'refresh', 'bottom'], 'the newest page, live, at the bottom');
+"""
+        )
+    )
+
+
+def test_a_new_walk_over_a_hit_list_loads_its_own_window() -> None:
+    run_node(
+        _script(
+            """
+CHAT_HITS = [500, 499]; COUNT = 2;
+messages.value = [row(500), row(499)];
+lastSearchedQuery.value = 'hello';
+await startChatWalk('hello', 'header');
+assert.ok(URLS.some(u => u.endsWith('/messages/500/context')), 'the list was not the chat: the hit loads its window');
+assert.equal(lastSearchedQuery.value, '');
+"""
+        )
+    )
+
+
+def test_loading_pages_reads_the_list_query_in_both_modes() -> None:
+    html = template()
+    run_node(
+        "\n".join(
+            [
+                """
+"use strict";
+const assert = require('node:assert/strict');
+const ref = value => ({ value });
+const nextTick = (fn) => Promise.resolve().then(fn);
+const console = { error: (...a) => { throw new Error('loadMessages logged an error: ' + a.join(' ')); } };
+const selectedChat = ref({ id: 9 });
+const currentNav = ref({ type: 'chat', chatId: 9 });
+const searchDateFrom = ref(''), searchDateTo = ref(''), deletedOnly = ref(false), editedOnly = ref(false);
+const messages = ref([]); const page = ref(0); const hasMore = ref(true); const loading = ref(false);
+let chatVersion = 0;
+let messagesScrollObserver = null; const loadMoreSentinel = ref(null);
+let COUNTS = 0; const updateSearchHighlightCount = () => { COUNTS += 1; };
+let LIST_TEXT = '';
+const listSearchText = () => LIST_TEXT;
+const URLS = [];
+const fetch = async (url) => { URLS.push(url); return { json: async () => [{ id: 1, date: '2026-01-01T10:00:00' }] }; };
+""",
+                const_function(html, "loadMessages"),
+                """
+(async () => {
+await loadMessages();
+assert.equal(loading.value, false, 'the load finished (no error in its finally block)');
+assert.ok(!URLS[0].includes('search='), 'a plain page');
+assert.equal(COUNTS, 0);
+LIST_TEXT = 'hello'; hasMore.value = true; messages.value = [];
+await loadMessages();
+assert.match(URLS[1], /search=hello/);
+assert.equal(COUNTS, 1, 'a list page counts its hits');
+})().catch(e => { process.stderr.write(`${e.stack}\\n`); process.exitCode = 1; }).finally(() => process.exit());
+""",
+            ]
+        )
+    )
+
+
+def test_the_walk_query_marks_the_words_in_context() -> None:
+    html = template()
+    term = html[html.index("const searchHighlightTerm = computed(() => {") :][:400]
+    assert "walk && walk.kind === 'chat' ? walk.query : ''" in term

@@ -5466,9 +5466,11 @@
                 const openDeletedMessages = ref({})
                 const lastSearchedQuery = ref('')
                 // Search term for highlighting (strip from: prefixes)
-                const searchHighlightTerm = computed(() =>
-                    messageSearchQuery.value.replace(/from:\S+/g, '').trim()
-                )
+                const searchHighlightTerm = computed(() => {
+                    const walk = hitWalk.value
+                    const text = messageSearchQuery.value || (walk && walk.kind === 'chat' ? walk.query : '')
+                    return text.replace(/from:\S+/g, '').trim()
+                })
                 // Bidirectional loading state
                 const hasMoreNewer = ref(false)
                 const loadingNewer = ref(false)
@@ -7188,6 +7190,25 @@
                     walkNavSeq++
                     hitWalk.value = null
                 }
+                // A walk shown in context leaves a context window, the refresh stopped:
+                // ending it brings the newest page back, live, as a chat opens.
+                const backToLiveChat = async () => {
+                    if (!selectedChat.value) return
+                    const myVersion = ++chatVersion
+                    loading.value = false
+                    messages.value = []
+                    page.value = 0
+                    hasMore.value = true
+                    hasMoreNewer.value = false
+                    contextMode.value = false
+                    await loadMessages()
+                    if (chatVersion !== myVersion) return
+                    await nextTick()
+                    if (chatVersion !== myVersion) return
+                    setupMessagesScrollObserver()
+                    startMessageRefresh()
+                    scrollToBottom()
+                }
                 const walkPageUrl = (walk, offset) => {
                     if (walk.kind === 'chat') {
                         const params = new URLSearchParams({ search: walk.query, limit: String(WALK_PAGE), offset: String(offset) })
@@ -7279,6 +7300,10 @@
                     if (!chat || chat.id !== chatId || !sameTopic) {
                         const target = chats.value.find(c => c.id === chatId) ||
                             { id: chatId, title: row.chat_title || 'Chat ' + chatId }
+                        if (target.is_forum) {
+                            await showForumHit(target, row)
+                            return
+                        }
                         walkPicking = true
                         let opening
                         try { opening = selectChat(target, { targetMsgId: row.id }) } finally { walkPicking = false }
@@ -7316,6 +7341,30 @@
                     if (contextMode.value) setupNewerMessagesObserver()
                     else startMessageRefresh()
                     await scrollToMessage(row.id)
+                }
+                // A forum hit: its topic list opens (selectChat does that for a forum),
+                // then the topic that holds it, on a window around it. A row without its
+                // topic (a sidebar hit) asks the context endpoint for its own row.
+                const asWalkPick = (open) => {
+                    walkPicking = true
+                    try { return open() } finally { walkPicking = false }
+                }
+                const showForumHit = async (chat, row) => {
+                    await asWalkPick(() => selectChat(chat))
+                    let full = row
+                    if (row.reply_to_top_id === undefined || !row.date) {
+                        try {
+                            const win = await fetchContextWindow(chat.id, row.id)
+                            full = win.rows.find(m => Number(m.id) === Number(row.id)) || row
+                        } catch (e) {
+                            showToast('Could not open that result', 'error')
+                            return
+                        }
+                    }
+                    const topicId = Number(full.reply_to_top_id ?? 1)
+                    const topic = topics.value.find(t => Number(t.id) === topicId) ||
+                        { id: topicId, title: topicId === 1 ? 'General' : 'Topic' }
+                    await asWalkPick(() => selectTopic(chat, topic, { targetRow: full }))
                 }
                 const goToWalkHit = async (index) => {
                     const walk = hitWalk.value
@@ -7361,6 +7410,15 @@
                     if (!chat || !query) return
                     const nav = currentNav.value
                     const topicId = nav.type === 'chat' && nav.topicId && nav.topicId !== 'all' ? nav.topicId : null
+                    // The pane may hold a hit list (Show as List): it is not the chat,
+                    // so the first hit loads its own window instead of scrolling in it.
+                    if (hitWalk.value?.listMode || lastSearchedQuery.value) {
+                        ++chatVersion
+                        lastSearchedQuery.value = ''
+                        loading.value = false
+                        messages.value = []
+                        hasMore.value = false
+                    }
                     const walk = await startWalk({ kind: 'chat', source, query, chatId: chat.id, topicId })
                     const counting = loadWalkTotal(walk)
                     await loadWalkPage(walk)
@@ -7383,7 +7441,7 @@
                 const startGlobalWalk = async (result) => {
                     const query = searchQuery.value.trim().replace(/^@/, '')
                     const rows = globalMessageResults.value
-                    const index = Math.max(0, rows.indexOf(result))
+                    const index = Math.max(0, rows.findIndex(r => r.chat_id === result.chat_id && r.id === result.id))
                     await startWalk({ kind: 'global', source: 'sidebar', query }, {
                         rows, offset: rows.length, hasMore: globalSearchTotal.value > rows.length,
                         total: globalSearchTotal.value || null, capped: false,
@@ -7402,7 +7460,7 @@
                     if (walk.kind === 'chat') {
                         walk.listMode = true
                         if (walk.source === 'header') {
-                            await searchMessages()
+                            await reloadMessageList()
                         } else {
                             await showOverlayHitList(walk.query)
                         }
@@ -7462,7 +7520,8 @@
                     }
                     if (!query || searchDateFrom.value || searchDateTo.value || deletedOnly.value || editedOnly.value) {
                         endHitWalk()
-                        searchMessages()
+                        // The reload that also leaves a context window behind.
+                        reloadMessageList()
                         return
                     }
                     lastSearchedQuery.value = ''
@@ -9539,6 +9598,10 @@
                     if (loading.value || !hasMore.value || !selectedChat.value) return
 
                     const myVersion = chatVersion
+                    // The search text filters the list only in list mode: a walk that
+                    // shows each hit in its context pages the chat as it is. Read once,
+                    // before the try, so the finally block sees it too.
+                    const listQuery = listSearchText()
                     loading.value = true
                     try {
                         const limit = 50
@@ -9554,9 +9617,6 @@
 
                         // Use cursor-based pagination (faster) instead of offset
                         // Skip cursor when searching or date-filtering (use offset instead)
-                        // The search text filters the list only in list mode: a walk that
-                        // shows each hit in its context pages the chat as it is.
-                        const listQuery = listSearchText()
                         if (messages.value.length > 0 && !listQuery && !hasDateFilter && !deletedOnly.value && !editedOnly.value) {
                             // Find the oldest message (messages are sorted newest first)
                             const oldestMsg = messages.value.reduce((oldest, msg) => {
@@ -9746,7 +9806,11 @@
                     searchMatchCount.value = 0
                     searchMatchIndex.value = -1
                     resetSearchHitTotal()
-                    if (hitWalk.value?.source === 'header') endHitWalk()
+                    if (hitWalk.value?.source === 'header') {
+                        const inContext = !hitWalk.value.listMode
+                        endHitWalk()
+                        if (inContext) return backToLiveChat()
+                    }
                     // Invalidate in-flight search responses and reload unfiltered
                     ++chatVersion
                     messages.value = []
@@ -12965,7 +13029,11 @@
                     clearTimeout(msgSearchDebounceTimer)
                     if (searchAbortCtrl) searchAbortCtrl.abort()
                     resetSearchHitTotal()
-                    if (hitWalk.value?.source === 'overlay') endHitWalk()
+                    let overlayWalkInContext = false
+                    if (hitWalk.value?.source === 'overlay') {
+                        overlayWalkInContext = !hitWalk.value.listMode
+                        endHitWalk()
+                    }
                     searchBarVisible.value = false
                     const hadQuery = !!msgSearchQuery.value
                     msgSearchQuery.value = ''
@@ -12974,6 +13042,11 @@
                     semanticResults.value = []
                     semanticSearchLoading.value = false
                     clearSearchHighlights()
+                    // A search shown in context: back to the newest page, live.
+                    if (overlayWalkInContext) {
+                        backToLiveChat()
+                        return
+                    }
                     // Reload original messages if we had searched
                     if (hadQuery && selectedChat.value) {
                         messages.value = []
