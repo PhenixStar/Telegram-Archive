@@ -2245,6 +2245,11 @@ class TelegramBackup(BackupMediaMixin, BackupExtractionMixin):
                             # unchecked messages. Stop, and resume here next run.
                             stopped = f"a connection error ({e.__class__.__name__})"
                             break
+                        except (AuthKeyError, UnauthorizedError, UserDeactivatedError) as e:
+                            # The session is gone, so nothing further will succeed.
+                            # Stop with the cursor unmoved, like a lost connection.
+                            stopped = f"an authorization error ({e.__class__.__name__})"
+                            break
                         except Exception as e:
                             # Likely to repeat on this batch. Like the window pass,
                             # skip it: the cursor moves past it and the next pass

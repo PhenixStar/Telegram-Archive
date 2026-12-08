@@ -329,6 +329,22 @@ async def test_a_lost_connection_stops_the_rotation_without_moving_the_cursor(re
     assert "stopped early after a connection error" in caplog.text
 
 
+async def test_a_dead_session_stops_the_rotation_without_moving_the_cursor(real_adapter, caplog):
+    """An authorization error fails every later request too: skipping would mark unchecked messages as checked."""
+    from telethon.errors import AuthKeyError
+
+    await _seed(real_adapter, CHAT_A, older=range(1, 251))
+    await _seed(real_adapter, CHAT_B, older=range(1, 11))
+    telegram = FakeTelegram(fail_on_call=2, error=AuthKeyError(request=None, message="AUTH_KEY_UNREGISTERED"))
+
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        await _backup(real_adapter, telegram, budget=1000)._rotate_full_sync({CHAT_A: "entity-A", CHAT_B: "entity-B"})
+
+    assert await _state(real_adapter, CHAT_A) == (151, None)
+    assert telegram.checked("entity-B") == []
+    assert "stopped early after an authorization error" in caplog.text
+
+
 async def test_another_error_skips_the_batch_and_the_chat_carries_on(real_adapter):
     """Like the window pass: the failed batch is skipped, the rest of the chat is still checked."""
     await _seed(real_adapter, CHAT_A, older=range(1, 251))
