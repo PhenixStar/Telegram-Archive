@@ -4,6 +4,13 @@ All notable changes to this project are documented here.
 
 For upgrade instructions, see [Upgrading](#upgrading) at the bottom.
 
+## [8.3.2] - 2026-12-08
+
+### Fixed
+- When a reconnect in the middle of a run replaces the client, the parallel
+  downloader for large files is rebuilt on the new client instead of keeping the
+  old, disconnected one for the rest of the run.
+
 ## [8.3.1] - 2026-12-08
 
 ### Fixed

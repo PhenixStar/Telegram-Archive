@@ -93,6 +93,35 @@ class TestHealConnection(unittest.IsolatedAsyncioTestCase):
         connection.ensure_connected.assert_awaited_once()
 
 
+class TestHealDropsHelpersBoundToTheOldClient(unittest.IsolatedAsyncioTestCase):
+    """A heal that replaces the client must not leave the parallel downloader
+    holding the old, disconnected one."""
+
+    async def test_parallel_downloader_is_dropped_when_the_client_changes(self):
+        connection = MagicMock()
+        connection.ensure_connected = AsyncMock(return_value=MagicMock())
+        connection.client = connection.ensure_connected.return_value
+        backup = _make_backup(connection=connection)
+        backup._parallel_downloader = MagicMock()
+
+        self.assertTrue(await backup._heal_connection())
+
+        self.assertIs(backup.client, connection.client)
+        self.assertIsNone(backup._parallel_downloader)
+
+    async def test_parallel_downloader_is_kept_when_the_client_is_the_same(self):
+        connection = MagicMock()
+        backup = _make_backup(connection=connection)
+        connection.ensure_connected = AsyncMock(return_value=backup.client)
+        connection.client = backup.client
+        downloader = MagicMock()
+        backup._parallel_downloader = downloader
+
+        self.assertTrue(await backup._heal_connection())
+
+        self.assertIs(backup._parallel_downloader, downloader)
+
+
 class TestRefreshMediaHealsOnConnectionError(unittest.IsolatedAsyncioTestCase):
     """`_refresh_message_for_media`'s connection-error path heals the shared
     connection when one was provided, and stays a no-op otherwise."""

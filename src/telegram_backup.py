@@ -546,7 +546,12 @@ class TelegramBackup(BackupMediaMixin, BackupExtractionMixin):
             return True
         try:
             await self._connection.ensure_connected()
-            self.client = self._connection.client
+            healed = self._connection.client
+            if healed is not self.client:
+                # The parallel downloader keeps the client it was built with;
+                # drop it so the next large file builds one on the new client.
+                self._parallel_downloader = None
+            self.client = healed
             return True
         except Exception as e:
             logger.warning(f"Mid-run reconnect attempt failed: {e}")
