@@ -3943,7 +3943,7 @@
             <video v-else-if="lightboxMedia && isLightboxVideo(lightboxMedia)"
                 :src="getMediaUrl(lightboxMedia)"
                 class="max-h-[90vh] max-w-[90vw] object-contain"
-                controls autoplay
+                controls autoplay playsinline
                 @click.stop
                 @contextmenu.prevent="openContextMenu($event, 'lightbox', lightboxMedia)">
             </video>
@@ -7006,55 +7006,46 @@
                     // Main panel keeps showing current topic messages
                 }
 
-                /** Mobile (< md): History API for system back — plain chats only (forum/topics use in-app back). */
-                let mobileHistoryLayers = 0
-                const isMobileBreakpoint = () => typeof window !== 'undefined' && window.innerWidth < 768
-                const mobileBackStep = () => {
-                    const nav = currentNav.value
-                    if (nav.type === 'chat' && nav.topicId && nav.topicId !== 'all') {
-                        navigateBack()
-                        return
-                    }
-                    if (nav.type === 'topics') {
-                        navigateBack()
-                        return
-                    }
-                    if (selectedChat.value) {
-                        selectedChat.value = null
-                        stopMessageRefresh()
-                        messages.value = []
-                        return
-                    }
-                    if (canGoBack.value && nav.type === 'chatList') {
-                        navigateBack()
-                    }
-                }
-                const pushMobileHistoryIfNeeded = (chatId) => {
-                    if (!isMobileBreakpoint() || !Number.isFinite(Number(chatId))) return
-                    try {
-                        // Use `/` so URL matches the in-app clean state (permalink flow also replaceState → `/`).
-                        history.pushState({ tgMobileNav: true, chatId: Number(chatId) }, '', '/')
-                        mobileHistoryLayers++
-                    } catch (_) { /* ignore */ }
-                }
-                const pushMobileHistoryLayer = (state = {}) => {
-                    if (!isMobileBreakpoint()) return
-                    try {
-                        history.pushState({ tgMobileNav: true, ...state }, '', '/')
-                        mobileHistoryLayers++
-                    } catch (_) { /* ignore */ }
-                }
-                const onMobileChatHeaderBack = () => {
+                // Close the open chat and the views that show it: back to the chat list.
+                // Bumping chatVersion stops an in-flight selectChat from repainting it or
+                // restarting its refresh after the reader left.
+                const closeChat = () => {
+                    ++chatVersion
                     rightDockOpen.value = false
-                    if (isMobileBreakpoint() && mobileHistoryLayers > 0) {
-                        history.back()
-                        return
-                    }
-                    if (currentNav.value.type === 'chat' && currentNav.value.topicId) {
-                        navigateBack()
-                        return
-                    }
+                    showProfilePanel.value = false
+                    if (showPinnedOnly.value) closePinnedView()
                     selectedChat.value = null
+                    // A filter left on would keep a hidden view for Back to close.
+                    deletedOnly.value = false
+                    editedOnly.value = false
+                    // After the chat is gone, so clearing a query does not reload it.
+                    if (searchBarVisible.value) clearMsgSearch()
+                    stopMessageRefresh()
+                    messages.value = []
+                }
+
+                // Leave an open forum topic for its topic list. The topic's entries come
+                // off the nav stack and the pane closes, so the phone shows the topic list
+                // again (the sidebar hides while a chat is selected). The topics entry
+                // stays, so the next Back returns to the chat list.
+                const closeTopic = () => {
+                    while (navStack.value.length > 1) {
+                        const top = navStack.value[navStack.value.length - 1]
+                        if (top.type !== 'chat' || !top.topicId) break
+                        navStack.value.pop()
+                    }
+                    closeChat()
+                }
+
+                // The chat header's own Back arrow (phone only). It closes the chat (or
+                // the topic) rather than the topmost view, matching its placement; the
+                // browser's Back goes through handleAppBack().
+                const onMobileChatHeaderBack = () => {
+                    if (currentNav.value.type === 'chat' && currentNav.value.topicId) {
+                        closeTopic()
+                        return
+                    }
+                    closeChat()
                 }
                 
                 const loadFolders = async () => {
@@ -7166,7 +7157,6 @@
                     // v6.2.12: Store full chat object so selectTopic can use it for display name
                     navigateTo({ type: 'topics', chatId: chat.id, chatName: getChatName(chat), chat: chat })
                     await loadTopics(chat.id)
-                    pushMobileHistoryLayer({ layer: 'topics', chatId: chat.id })
                 }
                 
                 const selectTopic = async (chat, topic) => {
@@ -7196,7 +7186,6 @@
                     scrollToBottom()
                     setupMessagesScrollObserver()
                     startMessageRefresh()
-                    pushMobileHistoryLayer({ layer: 'topic-chat', chatId: chat.id, topicId: topic.id })
                 }
                 
                 const folderFilterLabel = computed(() => {
@@ -7590,6 +7579,10 @@
                                 }
 
                                 if (chatIdParam) {
+                                    // The Back guard waits until the link has left the
+                                    // address bar, or its entry would keep ?chat= and a
+                                    // Back would land on the link again.
+                                    appGuardSuppressed = true
                                     const chatId = parseInt(chatIdParam)
                                     let targetChat = chats.value.find(c => c.id === chatId)
                                     // Permalink fallback: chat may not be in first page — fetch from API
@@ -7608,11 +7601,9 @@
                                     } else {
                                         showToast('Chat not found or access denied', 'error')
                                     }
-                                    mobileHistoryLayers = 0
                                     window.history.replaceState({}, '', '/')
-                                    if (isMobileBreakpoint() && selectedChat.value) {
-                                        pushMobileHistoryIfNeeded(selectedChat.value.id)
-                                    }
+                                    appGuardSuppressed = false
+                                    syncAppGuard()
                                 }
                             }
                         } else {
@@ -8268,6 +8259,7 @@
                             const urlParams = new URLSearchParams(window.location.search)
                             const redirectPath = urlParams.get('redirect')
                             if (redirectPath) {
+                                appGuardSuppressed = true
                                 const pathMatch = redirectPath.match(/^\/chat\/(-?\d+)/)
                                 if (pathMatch) {
                                     const chatId = parseInt(pathMatch[1])
@@ -8290,11 +8282,9 @@
                                         showToast('Chat not found or access denied', 'error')
                                     }
                                 }
-                                mobileHistoryLayers = 0
                                 window.history.replaceState({}, '', '/')
-                                if (isMobileBreakpoint() && selectedChat.value) {
-                                    pushMobileHistoryIfNeeded(selectedChat.value.id)
-                                }
+                                appGuardSuppressed = false
+                                syncAppGuard()
                             }
                         } else {
                             loginError.value = 'Login failed'
@@ -8593,7 +8583,6 @@
                         setupMessagesScrollObserver()
                         setupNewerMessagesObserver()
                         // Do NOT start auto-refresh in context mode
-                        pushMobileHistoryIfNeeded(chat.id)
                         return
                     }
 
@@ -8614,7 +8603,6 @@
                     setupMessagesScrollObserver()
                     // Start auto-refresh for new messages
                     startMessageRefresh()
-                    pushMobileHistoryIfNeeded(chat.id)
                 }
                 
                 // Auto-refresh messages every 3 seconds to catch new messages
@@ -9410,7 +9398,7 @@
                     document.addEventListener('mousemove', onMove)
                     document.addEventListener('mouseup', onUp)
                 }
-                // Apply saved width on mount; popstate for mobile chat stack (plain chats)
+                // Apply saved width on mount
                 onMounted(() => {
                     applySidebarWidth()
                     const onWinResize = () => {
@@ -9422,23 +9410,14 @@
                         if (window.innerWidth < 768 && sidebarRef.value) {
                             sidebarRef.value.style.width = ''
                         } else {
-                            mobileHistoryLayers = 0
                             applySidebarWidth()
                         }
                     }
-                    const onPopState = () => {
-                        if (!isMobileBreakpoint()) return
-                        if (mobileHistoryLayers <= 0) return
-                        mobileHistoryLayers--
-                        mobileBackStep()
-                    }
                     window.addEventListener('resize', onWinResize)
-                    window.addEventListener('popstate', onPopState)
                 })
 
                 onBeforeUnmount(() => {
                     window.removeEventListener('resize', onWinResize)
-                    window.removeEventListener('popstate', onPopState)
                 })
 
                 // Link preview from raw_data
@@ -12920,6 +12899,143 @@
                         adminSessionsMessage.value = `Ended ${data.ended} session(s).`
                     } catch (e) { adminSessionsError.value = 'Network error' }
                 }
+
+                // ---- App Back / browser history ---------------------------------
+                // The viewer renders every screen by swapping Vue state, not by
+                // navigating documents, so a phone's Back used to leave the whole
+                // viewer. On a phone (below the md breakpoint, where the sidebar and
+                // the chat share the screen) keep ONE history entry while any
+                // back-able view is open: Back consumes it, closes the topmost view,
+                // and the watcher arms a fresh entry if more views remain. In-app
+                // close buttons mutate state as before; the watcher drops the entry
+                // when the last view closes. A wide screen keeps the browser's own Back.
+                let appGuardActive = false
+                let appGuardClosing = false
+                // True while a shared link is still in the address bar.
+                let appGuardSuppressed = false
+
+                const ensureAppGuard = () => {
+                    if (appGuardSuppressed || appGuardActive || !hasAppBack.value) return
+                    try {
+                        window.history.pushState(
+                            Object.assign({}, window.history.state, { tgAppGuard: true }),
+                            ''
+                        )
+                        appGuardActive = true
+                    } catch (e) {
+                        // A browser that refuses pushState still has every in-app
+                        // close button; Back simply keeps its previous behaviour.
+                        appGuardActive = false
+                    }
+                }
+
+                const dropAppGuard = () => {
+                    if (!appGuardActive) return
+                    appGuardActive = false
+                    appGuardClosing = true
+                    try {
+                        window.history.back()
+                    } catch (e) {
+                        appGuardClosing = false
+                    }
+                }
+
+                const syncAppGuard = () => {
+                    if (hasAppBack.value) ensureAppGuard()
+                    else dropAppGuard()
+                }
+
+                // Clear the chat-list search without focusing the field (a focus
+                // would raise a phone keyboard).
+                const clearChatListSearch = () => {
+                    if (searchDebounceTimer) clearTimeout(searchDebounceTimer)
+                    searchQuery.value = ''
+                    searchResults.value = []
+                    globalMessageResults.value = []
+                    globalSearchTotal.value = 0
+                    searchLoading.value = false
+                }
+
+                // The views Back can close, as [isOpen, close] pairs, topmost first:
+                // menus and overlays before panels, panels before the chat, the chat
+                // before the chat-list search under it. Back closes the first open
+                // one. hasAppBack and handleAppBack both read this table, so every
+                // view that arms the guard is one that Back can close, and every
+                // closer makes its own isOpen false.
+                const appBackViews = [
+                    [() => contextMenu.visible, () => closeContextMenu()],
+                    [() => lightboxOpen.value, () => closeLightbox()],
+                    [() => voiceSampleDialog.show, () => { voiceSampleDialog.show = false }],
+                    [() => showSettingsModal.value, () => { showSettingsModal.value = false }],
+                    [() => showDatePickerModal.value, () => closeDatePicker()],
+                    [() => showExportRangeModal.value, () => { showExportRangeModal.value = false }],
+                    [() => showExportMenu.value, () => { showExportMenu.value = false }],
+                    [() => folderDropdownOpen.value, () => { folderDropdownOpen.value = false }],
+                    [() => profileDropdownOpen.value, () => { profileDropdownOpen.value = false }],
+                    [() => tagView.value, () => closeTagView()],
+                    [() => versionsMessage.value, () => closeVersionsPanel()],
+                    [() => showChangesFeed.value, () => { showChangesFeed.value = false }],
+                    // The profile panel and the in-chat search only show with a chat.
+                    [() => showProfilePanel.value && selectedChat.value, () => { showProfilePanel.value = false }],
+                    [() => searchBarVisible.value && selectedChat.value, () => clearMsgSearch()],
+                    // The "Deleted only" and "Edited only" lists come back to the chat.
+                    [() => deletedOnly.value && selectedChat.value, () => closeDeletedOnly()],
+                    [() => editedOnly.value && selectedChat.value, () => closeEditedOnly()],
+                    [() => showPinnedOnly.value, () => closePinnedView()],
+                    [() => currentNav.value.type === 'chat' && currentNav.value.topicId, () => closeTopic()],
+                    [() => selectedChat.value, () => closeChat()],
+                    // A forum's topic list sits in the sidebar, which a phone hides
+                    // while a chat is open, so it comes after the chat.
+                    [() => currentNav.value.type === 'topics', () => navigateBackToChats()],
+                    // Below the chat: a chat opened from the results closes back to them.
+                    [() => searchActive.value, () => clearChatListSearch()],
+                    // A folder or the archived list.
+                    [() => navStack.value.length > 1, () => navigateBack()],
+                ]
+
+                const topAppBackView = () => appBackViews.find(([isOpen]) => isOpen())
+
+                // True while a phone shows any view that Back should close.
+                const hasAppBack = computed(() => windowWidth.value < 768 && !!topAppBackView())
+
+                const handleAppBack = () => {
+                    const view = topAppBackView()
+                    if (!view) return false
+                    view[1]()
+                    return true
+                }
+
+                watch(hasAppBack, (open) => {
+                    if (open) ensureAppGuard()
+                    else dropAppGuard()
+                })
+
+                // The entry the browser is on decides whether a guard exists. A
+                // reload or Forward can land on an old guard entry with no view
+                // open. Taking it as the guard lets syncAppGuard step off it, so
+                // the next Back is not a press that does nothing.
+                const settleAppGuard = (state) => {
+                    appGuardActive = !!(state && state.tgAppGuard)
+                    syncAppGuard()
+                }
+
+                // Browser/Android/iOS Back and Forward. The guard entry is gone by
+                // the time popstate fires: close exactly one view, then arm a new
+                // guard if more remain.
+                window.addEventListener('popstate', (event) => {
+                    if (appGuardClosing) {
+                        // Our own history.back() arriving. A view can open while it
+                        // is on its way, and the browser still leaves the guard
+                        // entry, so settleAppGuard arms a new one.
+                        appGuardClosing = false
+                    } else if (appGuardActive) {
+                        handleAppBack()
+                    }
+                    settleAppGuard(event.state)
+                })
+
+                // A reload keeps the entry the page was on, guard or not.
+                settleAppGuard(window.history.state)
 
                 return {
                     chats,
