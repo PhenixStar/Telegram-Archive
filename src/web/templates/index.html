@@ -42,6 +42,7 @@
         })();
     </script>
     <style>
+        [v-cloak] { display: none !important; }
         /* ===== Theme System — CSS Custom Properties ===== */
         /* Telegram-native color system: --tg-primary is the main accent,
            --tg-green for online/success, --tg-link for hyperlinks,
@@ -1018,6 +1019,19 @@
             border-radius: 12px;
             overflow: hidden;
         }
+        /* The message a jump landed on (a shared link, a reply quote, a search
+           hit): an accent outline on its bubble, or on its one picture in an
+           album, for JUMP_OUTLINE_MS. A reactive class, so it survives Vue
+           drawing the row again. Nothing moves, so reduced motion needs no variant. */
+        .jump-target > .message-bubble,
+        .jump-target > .deleted-pill,
+        .jump-target > .service-message,
+        .album-item.jump-target {
+            outline: 3px solid var(--tg-accent);
+        }
+        .album-item.jump-target {
+            outline-offset: -3px;
+        }
         .album-item {
             aspect-ratio: 1;
             min-height: 80px;
@@ -1282,9 +1296,15 @@
 </head>
 
 <body class="text-white h-screen h-full-vh overflow-hidden login-bg-animated" style="background-image: linear-gradient(135deg, var(--login-gradient-from), var(--login-gradient-via), var(--login-gradient-to))">
-    <div id="app" class="w-full h-full h-full-vh">
+    <div id="app" v-cloak class="w-full h-full h-full-vh">
+        <!-- Only the first session check: a sign-in attempt keeps the form mounted. -->
+        <div v-if="checkingSession" role="status"
+            class="w-full h-full flex items-center justify-center text-sm"
+            style="background: var(--tg-bg, #181818); color: var(--tg-muted);">
+            Loading archive…
+        </div>
         <!-- Login Page -->
-        <div v-if="!isAuthenticated" class="w-full h-full flex items-center justify-center relative overflow-hidden"
+        <div v-else-if="!isAuthenticated" class="w-full h-full flex items-center justify-center relative overflow-hidden"
             style="background: var(--tg-bg, #181818);" @click="profileDropdownOpen = false">
             <!-- Floating background orbs (theme-aware) -->
             <div class="login-orb login-orb-1"></div>
@@ -1426,7 +1446,7 @@
                         </span>
                         <span v-else>Sign in</span>
                     </button>
-                    <a v-if="oidcEnabled" href="/api/oidc/login"
+                    <a v-if="oidcEnabled" href="/api/oidc/login" @click="rememberSsoLink"
                         class="login-btn block w-full text-center text-white rounded-xl py-3 font-semibold text-sm tracking-wide"
                         style="background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.15);">
                         Sign in with {{ oidcProviderName }}
@@ -2411,14 +2431,15 @@
                         <template v-for="(msg, index) in sortedMessages" :key="msg.id">
                             <!-- Service Message (chat actions like photo changed, user joined, etc) -->
                             <!-- v6.0.0: Service type moved to raw_data.service_type -->
-                            <div v-if="msg.raw_data?.service_type === 'service'" class="flex justify-center my-2">
+                            <div v-if="msg.raw_data?.service_type === 'service'" class="flex justify-center my-2"
+                                :data-msg-id="msg.id" :class="{ 'jump-target': isJumpTarget(msg.id) }">
                                 <div class="service-message px-4 py-1.5 rounded-full text-xs text-center max-w-[80%]"
                                     style="background: var(--tg-msg-service); color: rgba(255,255,255,0.8);">
                                     {{ serviceLabel(msg) }}
                                 </div>
                             </div>
                             <!-- Regular Message (hide duplicate album messages - only show first in group) -->
-                            <div v-else-if="!isHiddenAlbumMessage(msg, index)" class="flex items-end gap-1.5" :class="[isOwnMessage(msg) ? 'justify-end' : 'justify-start', isLastInGroup(index) ? 'mb-2' : 'mb-0.5']">
+                            <div v-else-if="!isHiddenAlbumMessage(msg, index)" class="flex items-end gap-1.5" :class="[isOwnMessage(msg) ? 'justify-end' : 'justify-start', isLastInGroup(index) ? 'mb-2' : 'mb-0.5', isJumpTarget(msg.id) && !isFirstInAlbum(msg, index) ? 'jump-target' : '']">
                                 <!-- v8.1: Sender mini-avatar for incoming group messages -->
                                 <div v-if="!isOwnMessage(msg) && isGroup && isLastInGroup(index)"
                                     class="w-7 h-7 rounded-full flex items-center justify-center text-[10px] font-bold text-white shrink-0 mb-0.5 cursor-pointer"
@@ -2670,6 +2691,8 @@
                                             <div class="grid gap-1" :class="getAlbumGridClass(getAlbumForMessage(msg))">
                                                 <template v-for="albumMsg in getAlbumForMessage(msg)" :key="albumMsg.id">
                                                     <div class="album-item relative overflow-hidden rounded-lg cursor-pointer hover:opacity-90 transition"
+                                                        :data-album-message-id="albumMsg.id"
+                                                        :class="{ 'jump-target': isJumpTarget(albumMsg.id) }"
                                                         @click="openMedia(albumMsg)"
                                                         @contextmenu.prevent.stop="openContextMenu($event, 'image-in-message', albumMsg)"
                                                         @touchstart="startLongPress($event, 'image-in-message', albumMsg)"
@@ -5419,6 +5442,9 @@
                 const loadMoreSentinel = ref(null)
                 const loadNewerSentinel = ref(null)
                 const isAuthenticated = ref(false)
+                // True until the first /api/auth/check settles: the loading screen, so
+                // a signed-in reader does not see the sign-in form flash first.
+                const checkingSession = ref(true)
                 const authRequired = ref(false)
                 const oidcEnabled = ref(false)
                 const oidcProviderName = ref('single sign-on')
@@ -7010,6 +7036,7 @@
                 // Bumping chatVersion stops an in-flight selectChat from repainting it or
                 // restarting its refresh after the reader left.
                 const closeChat = () => {
+                    noteViewPick()
                     ++chatVersion
                     rightDockOpen.value = false
                     showProfilePanel.value = false
@@ -7159,7 +7186,11 @@
                     await loadTopics(chat.id)
                 }
                 
-                const selectTopic = async (chat, topic) => {
+                // With opts.targetRow (a message row of this topic, as the context
+                // endpoint returns it) the topic opens on a window around that message
+                // and resolves to 'landed', 'missing' or 'failed' like selectChat.
+                const selectTopic = async (chat, topic, opts = {}) => {
+                    noteViewPick()
                     // Invalidate any in-flight loads from previous chat/topic
                     const myVersion = ++chatVersion
                     stopMessageRefresh()
@@ -7171,6 +7202,8 @@
                     messages.value = []
                     page.value = 0
                     hasMore.value = true
+                    hasMoreNewer.value = false
+                    contextMode.value = false
                     messageSearchQuery.value = ''
                     deletedOnly.value = false
                     editedOnly.value = false
@@ -7178,6 +7211,51 @@
                     pinnedMessages.value = []
                     currentPinnedIndex.value = 0
                     showPinnedOnly.value = false
+                    const row = opts.targetRow
+                    let jumpOutcome
+                    if (row) {
+                        // The topic's pages on both sides of the message, by the same
+                        // date+id cursors the topic pages with. The older half includes
+                        // the message itself (before_id is exclusive).
+                        const base = `/api/chats/${chat.id}/messages?limit=50&topic_id=${topic.id}`
+                        const date = encodeURIComponent(row.date)
+                        const fetchTopicPage = async (cursor) => {
+                            const res = await fetch(`${base}&${cursor}`, { credentials: 'include' })
+                            if (!res.ok) throw new Error(`topic window ${res.status}`)
+                            return res.json()
+                        }
+                        loading.value = true
+                        try {
+                            const [older, newer] = await Promise.all([
+                                fetchTopicPage(`before_date=${date}&before_id=${Number(row.id) + 1}`),
+                                fetchTopicPage(`after_date=${date}&after_id=${Number(row.id)}`),
+                            ])
+                            if (chatVersion !== myVersion) return
+                            loading.value = false
+                            messages.value = [...newer, ...older]
+                            hasMore.value = older.length >= 50
+                            hasMoreNewer.value = newer.length >= 50
+                            // Caught up already: the topic refreshes like a normal one.
+                            contextMode.value = hasMoreNewer.value
+                            void loadChatStats(chat.id)
+                            await nextTick()
+                            if (chatVersion !== myVersion) return
+                            const found = await scrollToMessage(row.id)
+                            if (chatVersion !== myVersion) return
+                            setupMessagesScrollObserver()
+                            if (contextMode.value) setupNewerMessagesObserver()
+                            else startMessageRefresh()
+                            return found ? 'landed' : 'missing'
+                        } catch (e) {
+                            if (chatVersion !== myVersion) return
+                            console.error('[Link] Topic window failed to load', e)
+                            // Open the topic at its newest page instead of an empty pane.
+                            loading.value = false
+                            messages.value = []
+                            hasMore.value = true
+                            jumpOutcome = 'failed'
+                        }
+                    }
                     await loadMessages()
                     if (chatVersion !== myVersion) return
                     await loadChatStats(chat.id)
@@ -7186,6 +7264,7 @@
                     scrollToBottom()
                     setupMessagesScrollObserver()
                     startMessageRefresh()
+                    return jumpOutcome
                 }
                 
                 const folderFilterLabel = computed(() => {
@@ -7451,6 +7530,169 @@
                     loadingStats.value = false
                 }
 
+                // ---- Shared message links ----------------------------------------
+                // A link is /?chat=<id>&msg=<id>, the permalink path /chat/<id>?msg=<id>,
+                // or the sign-in hand-back /?redirect=/chat/<id>?msg=<id>. Returns the
+                // raw { chat, msg } strings the address bar holds, or null.
+                const linkInUrl = () => {
+                    const url = new URL(location.href)
+                    const params = url.searchParams
+                    const path = url.pathname.match(/^\/chat\/(-?\d+)\/?$/)
+                    if (path) return { chat: path[1], msg: params.get('msg') }
+                    if (params.get('chat')) return { chat: params.get('chat'), msg: params.get('msg') }
+                    const back = (params.get('redirect') || '').match(/^\/chat\/(-?\d+)(?:\?(.*))?$/)
+                    if (back) return { chat: back[1], msg: new URLSearchParams(back[2] || '').get('msg') }
+                    return null
+                }
+                // Set once a link left the address bar: popstate keeps it out of every
+                // entry after that, the one under the Back guard included.
+                let linkParamsDropped = false
+                // Remove the link from the address bar, keeping everything else.
+                const dropLinkFromUrl = () => {
+                    linkParamsDropped = true
+                    const url = new URL(location.href)
+                    for (const name of ['chat', 'msg', 'redirect']) url.searchParams.delete(name)
+                    if (/^\/chat\//.test(url.pathname)) url.pathname = '/'
+                    history.replaceState(history.state, '', url)
+                }
+
+                // Single sign-on returns to the site root. Carry the link in this tab
+                // only, for ten minutes, and consume it once on return.
+                const ssoLinkKey = 'archive_sso_link'
+                try {
+                    const saved = JSON.parse(sessionStorage.getItem(ssoLinkKey))
+                    sessionStorage.removeItem(ssoLinkKey)
+                    const chatOk = saved && /^-?\d+$/.test(String(saved.chat))
+                    const msgOk = saved && (saved.msg == null || /^\d+$/.test(String(saved.msg)))
+                    if (!linkInUrl() && chatOk && msgOk && saved.expires > Date.now()) {
+                        const url = new URL(location.href)
+                        url.searchParams.set('chat', saved.chat)
+                        if (saved.msg != null) url.searchParams.set('msg', saved.msg)
+                        // Kept in the URL so a refresh retries it until it opens.
+                        history.replaceState(history.state, '', url)
+                    }
+                } catch { /* Session storage is optional. */ }
+                const rememberSsoLink = () => {
+                    const link = linkInUrl()
+                    if (!link) return
+                    try {
+                        sessionStorage.setItem(ssoLinkKey, JSON.stringify({
+                            chat: link.chat, msg: link.msg, expires: Date.now() + 600000
+                        }))
+                    } catch { /* The provider can still authenticate this tab. */ }
+                }
+
+                // The shared link being opened ({ chatId, messageId }), or null. The
+                // reader picking a chat or a topic, or closing the chat, abandons it.
+                let pendingLink = null
+                // True only while the link itself calls selectChat.
+                let linkPicking = false
+                // Run one view pick on behalf of the link. The pick notes itself in its
+                // synchronous start, so the flag only needs to cover the call.
+                const asLinkPick = (open) => {
+                    linkPicking = true
+                    try {
+                        return open()
+                    } finally {
+                        linkPicking = false
+                    }
+                }
+
+                // selectChat, selectTopic and closeChat call this first. Any view pick
+                // ends the outline and the centering of the previous jump. A pick by the
+                // reader also abandons the link and drops it from the address bar, so a
+                // refresh does not reopen a link the reader left.
+                const noteViewPick = () => {
+                    jumpTarget.value = null
+                    stopHoldingJumpTarget()
+                    if (linkPicking) return
+                    pendingLink = null
+                    if (linkInUrl()) dropLinkFromUrl()
+                    // The link left the URL, so the Back guard no longer waits for it.
+                    if (appGuardSuppressed) {
+                        appGuardSuppressed = false
+                        syncAppGuard()
+                    }
+                }
+
+                // A forum link lands inside the topic that holds the message. The forum's
+                // topic list opens first (selectChat does that for a forum), then the
+                // message's own row names its topic. Resolves like selectChat's jump.
+                const openForumLink = async (chat, messageId, current) => {
+                    await asLinkPick(() => selectChat(chat))
+                    if (!current()) return undefined
+                    const res = await fetch(`/api/chats/${chat.id}/messages/${messageId}/context`, { credentials: 'include' })
+                    if (!current()) return undefined
+                    if (res.status === 403 || res.status === 404) return 'missing'
+                    if (!res.ok) return 'failed'
+                    const data = await res.json()
+                    if (!current()) return undefined
+                    const row = (data.messages || []).find(m => Number(m.id) === messageId)
+                    if (!row) return 'missing'
+                    // Messages from before the chat became a forum carry no topic: General.
+                    const topicId = Number(row.reply_to_top_id ?? 1)
+                    const topic = topics.value.find(t => Number(t.id) === topicId) ||
+                        { id: topicId, title: topicId === 1 ? 'General' : 'Topic' }
+                    return asLinkPick(() => selectTopic(chat, topic, { targetRow: row }))
+                }
+
+                // Open a link. The URL is cleaned once the link has done all it can: it
+                // opened, or the archive answered that the chat or the message is not
+                // there. It stays after a failure on the way (network, server), so a
+                // refresh retries it. Every step after a wait checks the link is still
+                // the current one. The Back guard waits for it: a guard armed while the
+                // link is in the URL would copy it into its entry.
+                const openLinkedMessage = async (link) => {
+                    const chatRaw = String(link.chat ?? '')
+                    const chatId = /^-?\d+$/.test(chatRaw) ? Number(chatRaw) : NaN
+                    if (!Number.isSafeInteger(chatId)) {
+                        showToast('Chat not found or access denied', 'error')
+                        dropLinkFromUrl()
+                        return
+                    }
+                    const msgRaw = link.msg == null ? '' : String(link.msg)
+                    const msgNum = Number(msgRaw)
+                    // A message id that cannot match opens the chat at its newest page.
+                    const messageId = /^\d+$/.test(msgRaw) && Number.isSafeInteger(msgNum) && msgNum > 0 ? msgNum : null
+                    // No identifiers in the log line: message ids are PII.
+                    console.log('[Link] Opening a linked chat')
+                    const mine = { chatId, messageId }
+                    pendingLink = mine
+                    const current = () => pendingLink === mine
+                    const retryLater = () => showToast('Could not open that link. Refresh to try again.', 'error')
+                    appGuardSuppressed = true
+                    try {
+                        let targetChat = chats.value.find(c => c.id === chatId)
+                        if (!targetChat) {
+                            // Not in the first page of the list: ask for the chat itself.
+                            const res = await fetch(`/api/chats/${chatId}`, { credentials: 'include' })
+                            if (!current()) return
+                            if (res.status === 403 || res.status === 404) {
+                                showToast('Chat not found or access denied', 'error')
+                                dropLinkFromUrl()
+                                return
+                            }
+                            if (!res.ok) { retryLater(); return }
+                            targetChat = await res.json()
+                            if (!current()) return
+                        }
+                        const outcome = targetChat.is_forum && messageId
+                            ? await openForumLink(targetChat, messageId, current)
+                            : await asLinkPick(() => selectChat(targetChat, messageId ? { targetMsgId: messageId } : {}))
+                        if (!current()) return
+                        if (outcome === 'failed') { retryLater(); return }
+                        if (outcome === 'missing') showToast('Linked message unavailable', 'error')
+                        dropLinkFromUrl()
+                    } catch (e) {
+                        console.error('[Link] Failed to open the linked chat', e)
+                        if (current()) retryLater()
+                    } finally {
+                        if (current()) pendingLink = null
+                        appGuardSuppressed = false
+                        syncAppGuard()
+                    }
+                }
+
                 // Auth check on mount
                 onMounted(async () => {
                     // Global keyboard handler
@@ -7557,54 +7799,22 @@
                             // Profiles feed the login card and, once signed in, the account switcher
                             loadProfiles()  // fire-and-forget, non-blocking
 
+                            checkingSession.value = false
                             if (isAuthenticated.value) {
+                                // A shared link opens beside the sidebar: neither waits for
+                                // the other. It waits for the stats only, which carry the
+                                // viewer's time zone that its rows paint with.
+                                const link = linkInUrl()
+                                const stats = loadStats()
+                                const linkOpening = link ? stats.then(() => openLinkedMessage(link)) : null
                                 await loadChats()
-                                await loadStats()
+                                await stats
                                 await loadFolders()
                                 setupInfiniteScroll()
                                 startViewerHeartbeat()  // Notify backup scheduler of active viewer
                                 // Load feature flags early (gates UI for all roles)
                                 loadAiConfig()
-
-                                // Handle deep link from push notification or permalink
-                                const urlParams = new URLSearchParams(window.location.search)
-                                let chatIdParam = urlParams.get('chat')
-                                let msgIdParam = urlParams.get('msg')
-
-                                // Permalink: /chat/{chat_id}?msg={msg_id}
-                                const pathMatch = window.location.pathname.match(/^\/chat\/(-?\d+)$/)
-                                if (pathMatch) {
-                                    chatIdParam = pathMatch[1]
-                                    if (!msgIdParam) msgIdParam = urlParams.get('msg')
-                                }
-
-                                if (chatIdParam) {
-                                    // The Back guard waits until the link has left the
-                                    // address bar, or its entry would keep ?chat= and a
-                                    // Back would land on the link again.
-                                    appGuardSuppressed = true
-                                    const chatId = parseInt(chatIdParam)
-                                    let targetChat = chats.value.find(c => c.id === chatId)
-                                    // Permalink fallback: chat may not be in first page — fetch from API
-                                    if (!targetChat) {
-                                        try {
-                                            const chatRes = await fetch(`/api/chats/${chatId}`, { credentials: 'include' })
-                                            if (chatRes.ok) {
-                                                targetChat = await chatRes.json()
-                                            }
-                                        } catch {}
-                                    }
-                                    if (targetChat) {
-                                        // v9.0: Unified — selectChat handles context loading + scroll
-                                        const msgId = msgIdParam ? parseInt(msgIdParam) : null
-                                        await selectChat(targetChat, msgId ? { targetMsgId: msgId } : {})
-                                    } else {
-                                        showToast('Chat not found or access denied', 'error')
-                                    }
-                                    window.history.replaceState({}, '', '/')
-                                    appGuardSuppressed = false
-                                    syncAppGuard()
-                                }
+                                if (linkOpening) await linkOpening
                             }
                         } else {
                             // If status endpoint returns non-2xx, mark auth check as failed
@@ -7618,6 +7828,7 @@
                         authCheckFailed.value = true
                         // Show login form so user can try
                     } finally {
+                        checkingSession.value = false
                         loadingAuth.value = false
                     }
                     
@@ -8247,45 +8458,20 @@
                             userRole.value = data.role || 'super_admin'
                             currentUsername.value = data.username || ''
                             noDownload.value = !!data.no_download
+                            // A link the sign-in carried (the permalink's ?redirect=) opens
+                            // beside the sidebar, as on a page load.
+                            const link = linkInUrl()
+                            if (!link && new URL(location.href).searchParams.has('redirect')) dropLinkFromUrl()
+                            const stats = loadStats()
+                            const linkOpening = link ? stats.then(() => openLinkedMessage(link)) : null
                             await loadChats()
-                            await loadStats()
+                            await stats
                             await loadFolders()
                             setupInfiniteScroll()
                             startViewerHeartbeat()
                             await initNotifications()
                             initWebSocket()
-
-                            // Handle redirect after login (from permalink 302)
-                            const urlParams = new URLSearchParams(window.location.search)
-                            const redirectPath = urlParams.get('redirect')
-                            if (redirectPath) {
-                                appGuardSuppressed = true
-                                const pathMatch = redirectPath.match(/^\/chat\/(-?\d+)/)
-                                if (pathMatch) {
-                                    const chatId = parseInt(pathMatch[1])
-                                    const redirectParams = new URLSearchParams(redirectPath.split('?')[1] || '')
-                                    const msgId = redirectParams.get('msg')
-                                    let targetChat = chats.value.find(c => c.id === chatId)
-                                    // Permalink fallback: chat may not be in first page — fetch from API
-                                    if (!targetChat) {
-                                        try {
-                                            const chatRes = await fetch(`/api/chats/${chatId}`, { credentials: 'include' })
-                                            if (chatRes.ok) {
-                                                targetChat = await chatRes.json()
-                                            }
-                                        } catch {}
-                                    }
-                                    if (targetChat) {
-                                        // v9.0: Unified — selectChat handles context loading + scroll
-                                        await selectChat(targetChat, msgId ? { targetMsgId: parseInt(msgId) } : {})
-                                    } else {
-                                        showToast('Chat not found or access denied', 'error')
-                                    }
-                                }
-                                window.history.replaceState({}, '', '/')
-                                appGuardSuppressed = false
-                                syncAppGuard()
-                            }
+                            if (linkOpening) await linkOpening
                         } else {
                             loginError.value = 'Login failed'
                         }
@@ -8491,7 +8677,11 @@
                     }
                 }
                 
+                // Resolves to the jump's outcome when opts.targetMsgId is set: 'landed',
+                // 'missing' (the archive has no such message) or 'failed' (the window
+                // could not load; the chat opens at its newest page instead).
                 const selectChat = async (chat, opts = {}) => {
+                    noteViewPick()
                     // v6.2.0: If forum chat, open topics list instead
                     if (chat.is_forum) {
                         rightDockOpen.value = false
@@ -8552,10 +8742,13 @@
                     profileMembers.value = []
 
                     // v9.0: Context mode — load messages around target instead of latest
+                    let jumpOutcome
                     if (opts.targetMsgId) {
                         contextMode.value = true
                         pendingTargetMsgId.value = opts.targetMsgId
                         loading.value = true
+                        // The context answer's HTTP status; 0 when the request failed.
+                        let contextStatus = 0
                         try {
                             const ctxRes = await fetch(
                                 `/api/chats/${chat.id}/messages/${opts.targetMsgId}/context`,
@@ -8568,22 +8761,37 @@
                                 hasMore.value = ctxData.has_more_older !== false
                                 hasMoreNewer.value = ctxData.has_more_newer !== false
                             }
+                            contextStatus = ctxRes.status
                         } catch (e) { console.error('Context load failed:', e) }
+                        if (chatVersion !== myVersion) return
                         loading.value = false
-                        markChatSeen(chat)
-                        if (chatVersion !== myVersion) return
-                        await loadChatStats(chat.id)
-                        await loadPinnedMessages(chat.id)
-                        await nextTick()
-                        if (chatVersion !== myVersion) return
-                        scrollToMessage(opts.targetMsgId)
-                        if (!initialLoadDone.value) {
-                            requestAnimationFrame(() => { initialLoadDone.value = true })
+                        if (contextStatus >= 200 && contextStatus < 300) {
+                            markChatSeen(chat)
+                            // The pane lands first: the header figures and the pinned bar
+                            // fill in beside it.
+                            void loadChatStats(chat.id)
+                            void loadPinnedMessages(chat.id)
+                            await nextTick()
+                            if (chatVersion !== myVersion) return
+                            const found = await scrollToMessage(opts.targetMsgId)
+                            if (chatVersion !== myVersion) return
+                            if (!initialLoadDone.value) {
+                                requestAnimationFrame(() => { initialLoadDone.value = true })
+                            }
+                            setupMessagesScrollObserver()
+                            setupNewerMessagesObserver()
+                            // Do NOT start auto-refresh in context mode
+                            return found ? 'landed' : 'missing'
                         }
-                        setupMessagesScrollObserver()
-                        setupNewerMessagesObserver()
-                        // Do NOT start auto-refresh in context mode
-                        return
+                        // No window around the message (the archive does not have it, or
+                        // the request failed): open the chat at its newest page, so the
+                        // pane is never left empty.
+                        jumpOutcome = contextStatus === 403 || contextStatus === 404 ? 'missing' : 'failed'
+                        contextMode.value = false
+                        pendingTargetMsgId.value = null
+                        messages.value = []
+                        hasMore.value = true
+                        hasMoreNewer.value = false
                     }
 
                     // v8.1: Mark chat as seen (for unread badge)
@@ -8603,6 +8811,7 @@
                     setupMessagesScrollObserver()
                     // Start auto-refresh for new messages
                     startMessageRefresh()
+                    return jumpOutcome
                 }
                 
                 // Auto-refresh messages every 3 seconds to catch new messages
@@ -8819,9 +9028,14 @@
 
                         if (!newestMsg) return
 
-                        const url = `/api/chats/${selectedChat.value.id}/messages`
+                        let url = `/api/chats/${selectedChat.value.id}/messages`
                             + `?after_date=${encodeURIComponent(newestMsg.date)}`
                             + `&after_id=${newestMsg.id}&limit=50`
+                        // A topic's newer pages stay in the topic.
+                        const nav = currentNav.value
+                        if (nav.type === 'chat' && nav.topicId && nav.topicId !== 'all') {
+                            url += `&topic_id=${nav.topicId}`
+                        }
 
                         const res = await fetch(url, { credentials: 'include' })
                         const newMessages = await res.json()
@@ -12288,35 +12502,103 @@
                 }
 
                 const scrollToMessage = (msgId) => {
-                    const target = sortedMessages.value.find(m => m.id === msgId)
-                    if (target) {
-                        // A jump that lands on a folded deleted message opens it: the reader went there to read it.
-                        if (isDeletedFolded(target)) {
-                            openDeletedMessages.value = { ...openDeletedMessages.value, [deletedKey(target)]: true }
-                        }
-                        nextTick(() => {
-                            const container = messagesContainer.value
-                            const el = container.querySelector(`.message-bubble[data-msg-id="${msgId}"]`)
-                            if (el) {
-                                // Manual centering — scrollIntoView is unreliable in flex-col-reverse
-                                const containerRect = container.getBoundingClientRect()
-                                const elRect = el.getBoundingClientRect()
-                                const offset = elRect.top - containerRect.top
-                                    - (containerRect.height / 2) + (elRect.height / 2)
-                                // Use instant for large jumps (smooth fails over big distances in flex-col-reverse)
-                                const behavior = Math.abs(offset) > 800 ? 'instant' : 'smooth'
-                                container.scrollTo({
-                                    top: container.scrollTop + offset,
-                                    behavior
-                                })
-                                // Highlight briefly
-                                el.style.backgroundColor = '#1e40af'
-                                setTimeout(() => { el.style.backgroundColor = '' }, 1500)
-                            }
-                        })
-                    } else {
-                        console.log('Message not loaded yet')
+                    const target = sortedMessages.value.find(m => Number(m.id) === Number(msgId))
+                    if (!target) return Promise.resolve(false)
+                    // A jump that lands on a folded deleted message opens it: the reader went there to read it.
+                    if (isDeletedFolded(target)) {
+                        openDeletedMessages.value = { ...openDeletedMessages.value, [deletedKey(target)]: true }
                     }
+                    // Resolves to whether the message was on the page to land on.
+                    return nextTick(() => {
+                        const container = messagesContainer.value
+                        const el = container ? findJumpTarget(msgId) : null
+                        if (!el) return false
+                        markJumpTarget(msgId)
+                        // A shared link lands at once, with no smooth scroll, and holds its
+                        // target centered while the page settles. Other jumps scroll.
+                        if (pendingLink !== null && pendingLink.messageId === Number(msgId)) {
+                            holdJumpTarget(msgId)
+                            return true
+                        }
+                        // Manual centering — scrollIntoView is unreliable in flex-col-reverse
+                        const containerRect = container.getBoundingClientRect()
+                        const elRect = el.getBoundingClientRect()
+                        const offset = elRect.top - containerRect.top
+                            - (containerRect.height / 2) + (elRect.height / 2)
+                        // Use instant for large jumps (smooth fails over big distances in flex-col-reverse)
+                        const behavior = Math.abs(offset) > 800 ? 'instant' : 'smooth'
+                        container.scrollTo({
+                            top: container.scrollTop + offset,
+                            behavior
+                        })
+                        return true
+                    })
+                }
+
+                // The message a jump landed on, outlined for JUMP_OUTLINE_MS. A ref the
+                // template reads, so the outline follows the message when Vue draws its
+                // row or album item again. Message ids repeat across chats, so the chat
+                // is part of the target.
+                const JUMP_OUTLINE_MS = 5000
+                const jumpTarget = ref(null)
+                let jumpTargetTimer = null
+                const markJumpTarget = (msgId) => {
+                    jumpTarget.value = { chatId: selectedChat.value?.id ?? null, id: Number(msgId) }
+                    clearTimeout(jumpTargetTimer)
+                    jumpTargetTimer = setTimeout(() => { jumpTarget.value = null }, JUMP_OUTLINE_MS)
+                }
+                const isJumpTarget = (msgId) => jumpTarget.value !== null &&
+                    jumpTarget.value.id === Number(msgId) &&
+                    jumpTarget.value.chatId === (selectedChat.value?.id ?? null)
+
+                // The element a jump centers: its one picture when the message is an
+                // album member (only the album's first message has a row), else its row
+                // (a bubble, a folded deleted pill or a service line).
+                const findJumpTarget = (msgId) => {
+                    const pane = messagesContainer.value
+                    if (!pane) return null
+                    const id = Number(msgId)
+                    return pane.querySelector(`[data-album-message-id="${id}"]`) ||
+                        pane.querySelector(`[data-msg-id="${id}"]`)
+                }
+
+                // Put a jump target in the middle of the pane at once, or its top at the
+                // top when it is taller than the pane. Looked up by id on every call: Vue
+                // can replace the element, and a held node would be out of the page. The
+                // arithmetic is relative, so it holds in the flex-col-reverse pane too.
+                const centerJumpTarget = (msgId) => {
+                    const pane = messagesContainer.value
+                    const el = findJumpTarget(msgId)
+                    if (!pane || !el) return
+                    const box = el.getBoundingClientRect()
+                    pane.scrollTop += box.top - pane.getBoundingClientRect().top -
+                        Math.max(0, (pane.clientHeight - box.height) / 2)
+                }
+
+                // A shared link keeps its target centered while late content settles
+                // (pictures, fonts, rows drawn after the first paint): any size change of
+                // the pane or of a row centers it again. It stops at the reader's first
+                // wheel, touch, pointer or key input, at the next view pick, or after
+                // JUMP_HOLD_MS.
+                const JUMP_HOLD_MS = 8000
+                let stopHoldingJumpTarget = () => {}
+                const holdJumpTarget = (msgId) => {
+                    stopHoldingJumpTarget()
+                    const pane = messagesContainer.value
+                    const center = () => centerJumpTarget(msgId)
+                    center()
+                    if (!pane || typeof ResizeObserver !== 'function' || typeof AbortController !== 'function') return
+                    const layout = new ResizeObserver(center)
+                    layout.observe(pane)
+                    for (const row of pane.children) layout.observe(row)
+                    const input = new AbortController()
+                    const stop = () => input.abort()
+                    for (const name of ['wheel', 'touchstart', 'pointerdown', 'keydown']) {
+                        window.addEventListener(name, stop, { capture: true, passive: true, signal: input.signal })
+                    }
+                    const timer = setTimeout(stop, JUMP_HOLD_MS)
+                    input.signal.addEventListener('abort', () => { layout.disconnect(); clearTimeout(timer) }, { once: true })
+                    stopHoldingJumpTarget = stop
                 }
 
                 // Local nav topic id, mirroring the topic_id scoping already used by
@@ -13023,6 +13305,10 @@
                 // the time popstate fires: close exactly one view, then arm a new
                 // guard if more remain.
                 window.addEventListener('popstate', (event) => {
+                    // A shared link the reader left stays out of the address bar. The
+                    // entry under the guard still holds it when the link was left on the
+                    // guard entry, and a re-armed guard would copy it.
+                    if (linkParamsDropped && linkInUrl()) dropLinkFromUrl()
                     if (appGuardClosing) {
                         // Our own history.back() arriving. A view can open while it
                         // is on its way, and the browser still leaves the guard
@@ -13214,7 +13500,7 @@
                     isAuthenticated,
                     authRequired,
                     authCheckFailed,
-                    loadingAuth,
+                    loadingAuth, checkingSession, rememberSsoLink, isJumpTarget,
                     loginForm,
                     loginError,
                     oidcEnabled,

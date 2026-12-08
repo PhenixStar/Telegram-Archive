@@ -120,6 +120,11 @@ const searchResults = ref([]);
 const globalMessageResults = ref([]);
 const globalSearchTotal = ref(0);
 const searchLoading = ref(false);
+// The jump and link state closeChat's view pick touches.
+const jumpTarget = ref(null);
+let stopHoldingJumpTarget = () => {};
+let pendingLink = null;
+let linkPicking = false;
 const runAppWatch = () => {
     const watcher = watched[0];
     watcher.cb(watcher.source.value);
@@ -137,6 +142,10 @@ def _guard_script(body: str, history: str = "") -> str:
     return "\n".join(
         [
             PRELUDE,
+            # The real link state the guard reads: the URL parser, dropLinkFromUrl and
+            # the flag it sets when the link leaves the address bar.
+            block(html, "const linkInUrl = () =>", "// Single sign-on returns"),
+            const_function(html, "noteViewPick"),
             const_function(html, "navigateBack"),
             const_function(html, "navigateBackToChats"),
             const_function(html, "closeChat"),
@@ -564,5 +573,90 @@ def test_one_back_mechanism_and_the_header_uses_it() -> None:
         assert gone not in html
     assert '@click="onMobileChatHeaderBack"' in html
     assert re.search(r"^\s+onMobileChatHeaderBack,\s*$", html, re.MULTILINE)
-    # Both sign-in paths hold the guard while a permalink is still in the URL.
-    assert html.count("appGuardSuppressed = true") >= 1
+    # A shared link holds the guard while it is still in the URL.
+    assert "appGuardSuppressed = true" in html
+
+
+def test_a_left_link_does_not_come_back_with_the_entry_under_the_guard() -> None:
+    # The link failed on the way, so the URL kept it for a retry and the guard entry
+    # copied it. The reader then left the link (the address bar drops it), and closing the
+    # last view goes back to the entry under the guard. That entry must lose the link too,
+    # or a refresh opens the link the reader left.
+    run_node(
+        _guard_script(
+            """
+selectedChat.value = { id: 1 };
+runAppWatch();
+assert.equal(new URL(location.href).searchParams.get('chat'), '-1001', 'the guard copies the retryable link');
+
+dropLinkFromUrl();  // the reader picked another view
+selectedChat.value = null;
+runAppWatch();
+deliverHistory();
+assert.ok(!(window.history.state && window.history.state.tgAppGuard));
+assert.equal(new URL(location.href).search, '', 'the entry under the guard must lose the link');
+""",
+            history="entries[0].url = 'http://localhost/?chat=-1001&msg=5';",
+        )
+    )
+
+
+def test_a_left_permalink_is_scrubbed_from_the_entry_under_the_guard() -> None:
+    # The same with a view still open and the permalink path: Back closes the lightbox,
+    # lands on the entry under the guard (it still holds the link) and re-arms the guard
+    # for the chat. Neither entry may keep the link.
+    run_node(
+        _guard_script(
+            """
+selectedChat.value = { id: 1 };
+runAppWatch();
+lightboxOpen.value = true;
+runAppWatch();
+dropLinkFromUrl();
+assert.equal(entries[0].url, 'http://localhost/chat/-1001?msg=5&keep=1', 'only the guard entry is clean yet');
+
+pressBack();
+assert.equal(lightboxOpen.value, false);
+assert.ok(selectedChat.value, 'the chat stays open');
+assert.equal(entries[0].url, 'http://localhost/?keep=1', 'the entry under the guard must lose the link');
+assert.equal(location.href, 'http://localhost/?keep=1');
+""",
+            history="entries[0].url = 'http://localhost/chat/-1001?msg=5&keep=1';",
+        )
+    )
+
+
+def test_a_retryable_link_stays_when_the_reader_did_not_leave_it() -> None:
+    run_node(
+        _guard_script(
+            """
+selectedChat.value = { id: 1 };
+runAppWatch();
+lightboxOpen.value = true;
+runAppWatch();
+pressBack();
+assert.equal(lightboxOpen.value, false);
+assert.equal(new URL(location.href).searchParams.get('chat'), '-1001', 'a refresh still retries the link');
+""",
+            history="entries[0].url = 'http://localhost/?chat=-1001&msg=5';",
+        )
+    )
+
+
+def test_closing_the_chat_abandons_a_link_that_is_still_opening() -> None:
+    run_node(
+        _guard_script(
+            """
+selectedChat.value = { id: 1 };
+pendingLink = { chatId: 1, messageId: 5 };
+appGuardSuppressed = true;
+runAppWatch();
+assert.equal(historyCalls.pushes, 0, 'the guard waits for the link');
+onMobileChatHeaderBack();
+assert.equal(pendingLink, null, 'the reader left the link');
+assert.equal(location.href, 'http://localhost/', 'and it left the address bar');
+assert.equal(appGuardSuppressed, false);
+""",
+            history="entries[0].url = 'http://localhost/?chat=1&msg=5';",
+        )
+    )
