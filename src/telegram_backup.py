@@ -38,7 +38,7 @@ from telethon.utils import get_peer_id
 
 from .backup_extraction import BackupExtractionMixin
 from .backup_media import BackupMediaMixin
-from .config import Config, sync_deletions_edits_window
+from .config import Config, sync_deletions_edits_older_budget, sync_deletions_edits_window
 from .connection import TelegramConnection
 from .custom_emoji import (
     collect_stored_custom_emoji,
@@ -907,6 +907,9 @@ class TelegramBackup(BackupMediaMixin, BackupExtractionMixin):
             # archived, even if Telegram's API also returns it in folder=1.
             total_messages = 0
             backed_up_chat_ids = set()
+            # Dialogs the loop below reached; the ones an early stop never
+            # reached may still take part in the older-message rotation.
+            reached_chat_ids: set[int] = set()
             skipped_chats = 0
             consecutive_empty = 0
             early_stop_threshold = self.config.early_stop_threshold
@@ -914,6 +917,7 @@ class TelegramBackup(BackupMediaMixin, BackupExtractionMixin):
             for i, dialog in enumerate(filtered_dialogs, 1):
                 entity = dialog.entity
                 chat_id = self._get_marked_id(entity)
+                reached_chat_ids.add(chat_id)
                 chat_name = self._get_chat_name(entity)
                 is_archived = chat_id in archived_chat_ids and chat_id not in seen_chat_ids
                 if chat_id in archived_chat_ids and chat_id in seen_chat_ids:
@@ -1009,6 +1013,7 @@ class TelegramBackup(BackupMediaMixin, BackupExtractionMixin):
                 for i, dialog in enumerate(archived_to_backup, 1):
                     entity = dialog.entity
                     chat_id = self._get_marked_id(entity)
+                    reached_chat_ids.add(chat_id)
                     chat_name = self._get_chat_name(entity)
                     logger.info(f"  [Archived {i}/{len(archived_to_backup)}] chat {chat_id}")
 
@@ -1027,6 +1032,18 @@ class TelegramBackup(BackupMediaMixin, BackupExtractionMixin):
                         logger.error(f"    → Error: {e}", exc_info=True)
             else:
                 logger.info("No additional archived dialogs to back up")
+
+            # Rotating full deletion and edit pass over older messages
+            # (SYNC_DELETIONS_EDITS_OLDER_PER_RUN). Its progress is saved per
+            # batch, and a failure here must never cost the run its folders/stats.
+            if sync_deletions_edits_older_budget(self.config) > 0:
+                rotation_entities = self._older_rotation_entities(
+                    list(filtered_dialogs) + list(archived_to_backup), backed_up_chat_ids, reached_chat_ids, sync_map
+                )
+                try:
+                    await self._rotate_full_sync(rotation_entities)
+                except Exception as e:
+                    logger.error(f"Older-message rotation failed (resumes next run): {e.__class__.__name__}: {e}")
 
             # Reconcile group→supergroup migrations (#228): warn (count-only)
             # about tracked groups that migrated out of scope, and — when
@@ -1636,6 +1653,16 @@ class TelegramBackup(BackupMediaMixin, BackupExtractionMixin):
         # Save chat information
         chat_data = self._extract_chat_data(entity, is_archived=is_archived)
         await self.db.upsert_chat(chat_data)
+        # A deleted account sends no more messages, so the sender path never
+        # writes its users row again. Record the deletion there from the dialog.
+        # Best effort: a failed users row must never cost the chat its messages.
+        if chat_data.get("account_deleted") is True:
+            try:
+                sender_data = self._extract_user_data(entity)
+                if sender_data:
+                    await self.db.upsert_user(sender_data)
+            except Exception as e:
+                logger.warning(f"Could not record the deleted account on its user row: {e.__class__.__name__}")
 
         # Fetch forum topics early (cheap, message-independent API call) so the viewer
         # shows the topic list immediately, before the slow media backfill (issue #200).
@@ -2105,75 +2132,11 @@ class TelegramBackup(BackupMediaMixin, BackupExtractionMixin):
             batch_ids = local_ids[i : i + batch_size]
 
             try:
-                # Fetch current state from Telegram
-                remote_messages = await call_with_flood_retry(self.client.get_messages, entity, ids=batch_ids)
-
-                # Telegram may omit ids from the response instead of returning None
-                # for them, which shifts every later position: a positional zip
-                # would overwrite one message's text with another's or delete a
-                # live message. Trust positions only when the response provably
-                # lines up; otherwise pair by id and never delete an unmatched id.
-                aligned = len(remote_messages) == len(batch_ids) and all(
-                    remote_msg is None or remote_msg.id == msg_id
-                    for msg_id, remote_msg in zip(batch_ids, remote_messages)
+                deleted, updated = await self._sync_message_batch(
+                    chat_id, entity, batch_ids, local_messages, unflagged_ids
                 )
-                if aligned:
-                    pairs = list(zip(batch_ids, remote_messages))
-                else:
-                    remote_by_id = {m.id: m for m in remote_messages if m is not None}
-                    pairs = [(msg_id, remote_by_id.get(msg_id)) for msg_id in batch_ids]
-                    unmatched = sum(1 for _, m in pairs if m is None)
-                    logger.warning(
-                        f"  → Sync response misaligned ({unmatched} of {len(batch_ids)} ids unmatched); "
-                        "no deletions for unmatched ids this run"
-                    )
-
-                for msg_id, remote_msg in pairs:
-                    # Check for deletion
-                    if remote_msg is None:
-                        if not aligned:
-                            continue  # omitted from a misaligned response, not confirmed deleted
-                        if getattr(self.config, "deletion_mode", "soft") == "soft":
-                            # mark_message_deleted defaults deleted_at to now(UTC); this path
-                            # doesn't broadcast, so no need to pass an explicit timestamp.
-                            await self.db.mark_message_deleted(chat_id, msg_id)
-                        else:
-                            await self.db.delete_message(chat_id, msg_id)
-                        total_deleted += 1
-                        continue
-
-                    # Check for edits. Telethon delivers tz-aware UTC datetimes
-                    # while the archive stores naive UTC — normalize before
-                    # comparing, otherwise every previously-edited message looks
-                    # changed on every sync pass and pays a pointless locked
-                    # update round-trip.
-                    remote_edit_date = remote_msg.edit_date
-                    if remote_edit_date is not None and remote_edit_date.tzinfo is not None:
-                        remote_edit_date = remote_edit_date.replace(tzinfo=None)
-                    local_edit_date = local_messages[msg_id]
-
-                    if remote_edit_date and remote_edit_date == local_edit_date and msg_id in unflagged_ids:
-                        # Same edit, archived before the flag was kept: fill the
-                        # flag only. Text, edit_date and versions stay as they are.
-                        await self.db.fill_edit_hide(chat_id, msg_id, remote_edit_date, message_edit_hide(remote_msg))
-                    elif remote_edit_date and remote_edit_date != local_edit_date:
-                        # An edit may have replaced the photo or file: the old
-                        # media is kept as a version before the text moves, so
-                        # both carry the date the old state began.
-                        media_replaced = await self._keep_replaced_media(remote_msg, chat_id, "sync")
-                        # Update text and edit_date; count only edits the archive
-                        # actually accepted (the adapter re-checks under lock).
-                        outcome = await self._apply_edit(remote_msg, chat_id, "sync", media_changed=media_replaced)
-                        if outcome == "applied":
-                            total_updated += 1
-                        if media_replaced:
-                            await self._download_replaced_media(remote_msg, chat_id)
-
-                    # A poll's votes or closing, or a changed link preview, moves no
-                    # edit_date: the message is in hand, so its state is compared
-                    # with the newest kept on every pass.
-                    await self._keep_snapshots(remote_msg, chat_id, "sync")
-
+                total_deleted += deleted
+                total_updated += updated
             except Exception as e:
                 logger.error(f"Error syncing batch for chat {chat_id}: {e}")
 
@@ -2183,6 +2146,238 @@ class TelegramBackup(BackupMediaMixin, BackupExtractionMixin):
 
         if total_deleted > 0 or total_updated > 0:
             logger.info(f"  → Sync result: {total_deleted} deleted, {total_updated} updated")
+
+    def _older_rotation_entities(
+        self,
+        dialogs: list,
+        backed_up_chat_ids: set[int],
+        reached_chat_ids: set[int],
+        sync_map: dict[int, int],
+    ) -> dict[int, object]:
+        """``{chat_id: entity}`` of the chats the older-message rotation may visit this run.
+
+        Every chat this run backed up (smart-skipped ones included), plus the
+        selected dialogs an early stop never reached: those are the quiet chats
+        whose older messages only the rotation re-checks. An unreached chat
+        takes part only when it already has a sync_status row, so a chat the
+        archive has never stored gets no rotation row. A chat that failed this
+        run (no access, an error) stays out.
+        """
+        entities: dict[int, object] = {}
+        for dialog in dialogs:
+            chat_id = self._get_marked_id(dialog.entity)
+            if chat_id in backed_up_chat_ids or (chat_id not in reached_chat_ids and chat_id in sync_map):
+                entities.setdefault(chat_id, dialog.entity)
+        return entities
+
+    async def _rotate_full_sync(self, entities: dict[int, object]) -> None:
+        """Re-check a budgeted slice of OLDER messages, rotating over chats.
+
+        With SYNC_DELETIONS_EDITS_DAYS above 0 the per-chat pass reads only the
+        window; older messages were re-checked only by a run with DAYS=0, which
+        on a large archive takes many hours. SYNC_DELETIONS_EDITS_OLDER_PER_RUN
+        spreads that full pass over runs: each run re-checks up to that many
+        messages posted before the window, shared across chats, and each
+        request to Telegram costs a full batch of 100 from that budget.
+
+        The chats go in order: never completed first (one partway through
+        before one not started), then the one whose last completed pass is
+        oldest. A chat resumes below its saved cursor, which moves after every
+        batch, so a crash loses one batch at most. A chat whose slice reaches
+        its oldest message records the completion and starts over at the top
+        next time. A batch that fails with an ordinary error is skipped and
+        asked again on the chat's next pass; a FloodWait or a lost connection
+        stops the rotation with the cursor above that batch, until the next run.
+        """
+        budget = sync_deletions_edits_older_budget(self.config)
+        if budget <= 0 or not entities:
+            return
+        # Taken after the per-chat window passes, so this bound is a little
+        # later than theirs: messages on the boundary are checked twice rather
+        # than not at all.
+        before = utcnow_naive() - timedelta(days=sync_deletions_edits_window(self.config))
+        state = await self.db.get_full_sync_rotation()
+
+        def rotation_order(chat_id: int) -> tuple:
+            cursor, completed_at = state.get(chat_id, (None, None))
+            return (completed_at is not None, cursor is None, completed_at or datetime.min, chat_id)
+
+        remaining = budget
+        checked = deleted = updated = chats_visited = failed = 0
+        completed_now: set[int] = set()
+        stopped: str | None = None
+        for chat_id in sorted(entities, key=rotation_order):
+            if remaining <= 0:
+                break
+            entity = entities[chat_id]
+            cursor = state.get(chat_id, (None, None))[0]
+            limit = remaining
+            chats_visited += 1
+            try:
+                local_messages = await self.db.get_messages_sync_data(
+                    chat_id, before=before, below_id=cursor, limit=limit
+                )
+                if local_messages:
+                    local_ids = list(local_messages)
+                    logger.info(f"  → Older-message rotation: checking {len(local_ids)} older messages in a chat")
+                    unflagged_ids = await self.db.get_unflagged_edit_ids(
+                        chat_id, id_range=(min(local_ids), max(local_ids))
+                    )
+                    for i in range(0, len(local_ids), 100):
+                        batch_ids = local_ids[i : i + 100]
+                        # Telegram limits requests, not ids: a short batch costs a
+                        # full one, so many small chats cannot stretch a run past
+                        # budget / 100 requests.
+                        remaining -= max(len(batch_ids), 100)
+                        try:
+                            batch_deleted, batch_updated = await self._sync_message_batch(
+                                chat_id, entity, batch_ids, local_messages, unflagged_ids
+                            )
+                        except (FloodWaitError, FloodPremiumWaitError) as e:
+                            # Telegram wants a longer pause than the retry absorbs:
+                            # the cursor stays above this batch and the rest waits a run.
+                            stopped = f"a FloodWait ({e.__class__.__name__})"
+                            break
+                        except (ConnectionError, TimeoutError, OSError) as e:
+                            # call_with_flood_retry does not retry a lost
+                            # connection, and every later request would fail the
+                            # same way: skipping would move cursors past
+                            # unchecked messages. Stop, and resume here next run.
+                            stopped = f"a connection error ({e.__class__.__name__})"
+                            break
+                        except (AuthKeyError, UnauthorizedError, UserDeactivatedError) as e:
+                            # The session is gone, so nothing further will succeed.
+                            # Stop with the cursor unmoved, like a lost connection.
+                            stopped = f"an authorization error ({e.__class__.__name__})"
+                            break
+                        except Exception as e:
+                            # Likely to repeat on this batch. Like the window pass,
+                            # skip it: the cursor moves past it and the next pass
+                            # asks again, so one bad batch cannot stall the chat.
+                            logger.error(
+                                f"  → Older-message rotation: skipped a batch after an error: "
+                                f"{e.__class__.__name__}: {e}"
+                            )
+                            failed += len(batch_ids)
+                        else:
+                            checked += len(batch_ids)
+                            deleted += batch_deleted
+                            updated += batch_updated
+                        await self.db.save_full_sync_progress(chat_id, cursor=batch_ids[-1])
+                if stopped:
+                    logger.warning(
+                        f"  → Older-message rotation stopped for this run after {stopped}; "
+                        "it resumes at the same message next run"
+                    )
+                    break
+                if len(local_messages) < limit:
+                    # Fewer than asked for: the slice reached the chat's oldest message.
+                    await self.db.save_full_sync_progress(chat_id, cursor=None, completed_at=utcnow_naive())
+                    completed_now.add(chat_id)
+            except Exception as e:
+                # A database error for one chat keeps its saved progress; the
+                # other chats still get the rest of the budget.
+                logger.error(
+                    f"  → Older-message rotation: error in a chat, its progress is kept: {e.__class__.__name__}: {e}"
+                )
+
+        never_completed = sum(
+            1 for chat_id in entities if state.get(chat_id, (None, None))[1] is None and chat_id not in completed_now
+        )
+        logger.info(
+            f"Older-message rotation: re-checked {checked} older messages in {chats_visited} chat(s), "
+            f"{deleted} deleted, {updated} updated; {len(completed_now)} chat(s) finished a pass, "
+            f"{never_completed} of {len(entities)} have not finished one yet"
+            + (f"; {failed} skipped after errors, re-checked next pass" if failed else "")
+            + (f"; stopped early after {stopped}" if stopped else "")
+        )
+
+    async def _sync_message_batch(
+        self,
+        chat_id: int,
+        entity,
+        batch_ids: list[int],
+        local_messages: dict,
+        unflagged_ids: set[int],
+    ) -> tuple[int, int]:
+        """Check one batch of up to 100 stored ids against Telegram: ``(deleted, updated)``.
+
+        The body of the deletion and edit sync, shared by the per-chat window
+        pass and the rotating older-message pass. Raises when the fetch or a
+        write fails; the caller decides whether to skip the batch or stop.
+        """
+        deleted = 0
+        updated = 0
+        # Fetch current state from Telegram
+        remote_messages = await call_with_flood_retry(self.client.get_messages, entity, ids=batch_ids)
+
+        # Telegram may omit ids from the response instead of returning None
+        # for them, which shifts every later position: a positional zip
+        # would overwrite one message's text with another's or delete a
+        # live message. Trust positions only when the response provably
+        # lines up; otherwise pair by id and never delete an unmatched id.
+        aligned = len(remote_messages) == len(batch_ids) and all(
+            remote_msg is None or remote_msg.id == msg_id
+            for msg_id, remote_msg in zip(batch_ids, remote_messages)
+        )
+        if aligned:
+            pairs = list(zip(batch_ids, remote_messages))
+        else:
+            remote_by_id = {m.id: m for m in remote_messages if m is not None}
+            pairs = [(msg_id, remote_by_id.get(msg_id)) for msg_id in batch_ids]
+            unmatched = sum(1 for _, m in pairs if m is None)
+            logger.warning(
+                f"  → Sync response misaligned ({unmatched} of {len(batch_ids)} ids unmatched); "
+                "no deletions for unmatched ids this run"
+            )
+
+        for msg_id, remote_msg in pairs:
+            # Check for deletion
+            if remote_msg is None:
+                if not aligned:
+                    continue  # omitted from a misaligned response, not confirmed deleted
+                if getattr(self.config, "deletion_mode", "soft") == "soft":
+                    # mark_message_deleted defaults deleted_at to now(UTC); this path
+                    # doesn't broadcast, so no need to pass an explicit timestamp.
+                    await self.db.mark_message_deleted(chat_id, msg_id)
+                else:
+                    await self.db.delete_message(chat_id, msg_id)
+                deleted += 1
+                continue
+
+            # Check for edits. Telethon delivers tz-aware UTC datetimes
+            # while the archive stores naive UTC — normalize before
+            # comparing, otherwise every previously-edited message looks
+            # changed on every sync pass and pays a pointless locked
+            # update round-trip.
+            remote_edit_date = remote_msg.edit_date
+            if remote_edit_date is not None and remote_edit_date.tzinfo is not None:
+                remote_edit_date = remote_edit_date.replace(tzinfo=None)
+            local_edit_date = local_messages[msg_id]
+
+            if remote_edit_date and remote_edit_date == local_edit_date and msg_id in unflagged_ids:
+                # Same edit, archived before the flag was kept: fill the
+                # flag only. Text, edit_date and versions stay as they are.
+                await self.db.fill_edit_hide(chat_id, msg_id, remote_edit_date, message_edit_hide(remote_msg))
+            elif remote_edit_date and remote_edit_date != local_edit_date:
+                # An edit may have replaced the photo or file: the old
+                # media is kept as a version before the text moves, so
+                # both carry the date the old state began.
+                media_replaced = await self._keep_replaced_media(remote_msg, chat_id, "sync")
+                # Update text and edit_date; count only edits the archive
+                # actually accepted (the adapter re-checks under lock).
+                outcome = await self._apply_edit(remote_msg, chat_id, "sync", media_changed=media_replaced)
+                if outcome == "applied":
+                    updated += 1
+                if media_replaced:
+                    await self._download_replaced_media(remote_msg, chat_id)
+
+            # A poll's votes or closing, or a changed link preview, moves no
+            # edit_date: the message is in hand, so its state is compared
+            # with the newest kept on every pass.
+            await self._keep_snapshots(remote_msg, chat_id, "sync")
+
+        return deleted, updated
 
     async def _keep_replaced_media(self, message: Message, chat_id: int, source: str) -> bool:
         """True when an edit replaced this message's photo or file since it was archived.

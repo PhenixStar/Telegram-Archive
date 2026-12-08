@@ -248,11 +248,11 @@ class TestMediaEndpoint:
         assert "items" in data and "has_more" in data
         # image extension -> thumb_url
         img = data["items"][0]
-        assert img["thumb_url"] == "/media/thumb/200/-1001/photo_1.jpg"
+        assert img["thumb_url"] == "/media/thumb/320/-1001/photo_1.jpg"
         assert img["media_url"] == "/media/-1001/photo_1.jpg"
         # video extension also gets a thumb_url (THUMBNAIL_EXTENSIONS includes video)
         vid = data["items"][1]
-        assert vid["thumb_url"] == "/media/thumb/200/-1001/clip.mp4"
+        assert vid["thumb_url"] == "/media/thumb/320/-1001/clip.mp4"
         assert vid["media_url"] == "/media/-1001/clip.mp4"
 
     def test_traversal_item_stripped(self, gallery_client):
@@ -296,7 +296,7 @@ class TestMediaEndpoint:
         set_user(UserContext(username="v", role="viewer", allowed_chat_ids={-1001}, no_download=True))
         items = client.get("/api/chats/-1001/media").json()["items"]
         # valid items keep thumb_url but lose file_path and never get media_url
-        assert items[0]["thumb_url"] == "/media/thumb/200/-1001/photo_1.jpg"
+        assert items[0]["thumb_url"] == "/media/thumb/320/-1001/photo_1.jpg"
         assert "file_path" not in items[0]
         assert "media_url" not in items[0]
 

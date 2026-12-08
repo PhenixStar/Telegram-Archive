@@ -52,6 +52,10 @@ class Chat(Base):
     # Profile photo id this account currently sees for the chat (018). NULL is
     # "no photo" once a sighting exists in avatar_history, else "never recorded".
     avatar_photo_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    # When the archive first saw the account behind a private chat reported as
+    # deleted by Telegram (029). Set once and never cleared; the names it held
+    # before stay in first_name/last_name/username.
+    account_deleted_at: Mapped[datetime | None] = mapped_column(DateTime)
     last_synced_message_id: Mapped[int] = mapped_column(BigInteger, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
@@ -206,6 +210,9 @@ class User(Base):
     last_name: Mapped[str | None] = mapped_column(String(255))
     phone: Mapped[str | None] = mapped_column(String(50))
     is_bot: Mapped[int] = mapped_column(Integer, default=0)  # 0 or 1
+    # When the archive first saw this user reported as deleted by Telegram
+    # (029). Set once and never cleared, like chats.account_deleted_at.
+    account_deleted_at: Mapped[datetime | None] = mapped_column(DateTime)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, server_default=func.now()
@@ -532,6 +539,14 @@ class SyncStatus(Base):
     last_message_id: Mapped[int] = mapped_column(BigInteger, default=0)
     last_sync_date: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, server_default=func.now())
     message_count: Mapped[int] = mapped_column(Integer, default=0)
+    # Rotating full pass of SYNC_DELETIONS_EDITS_OLDER_PER_RUN. Progress
+    # bookkeeping, not observed archive state, so both move in place.
+    # full_sync_cursor: the current pass has checked every older message with an
+    # id at or above it and continues below it; NULL starts at the newest one.
+    # full_sync_completed_at: when the last pass reached the chat's oldest
+    # message; NULL for a chat that never finished one, which goes first.
+    full_sync_cursor: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    full_sync_completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     # Relationship
     chat: Mapped[Chat] = relationship("Chat", back_populates="sync_status")

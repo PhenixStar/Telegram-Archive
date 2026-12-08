@@ -14,6 +14,7 @@ from telethon.tl.types import (
 )
 
 from .avatar_utils import get_avatar_paths
+from .downloaded_video_thumbnails import store_downloaded_video_thumbnail
 from .media_integrity import visible_media_root
 from .message_utils import (
     METADATA_ONLY_MEDIA_TYPES,
@@ -407,6 +408,12 @@ class BackupMediaMixin:
                     "file_size": file_size,
                     "downloaded": False,
                 }
+
+            # The video's 320px still: Telegram's own thumbnail, else an ffmpeg
+            # frame. Best effort; the viewer makes one on request otherwise.
+            await store_downloaded_video_thumbnail(
+                self.client, message, file_path, self.config.media_path, media_type
+            )
 
             # Extract media metadata
             media_data = {

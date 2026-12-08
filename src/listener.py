@@ -40,7 +40,8 @@ from telethon.utils import get_peer_id
 
 from .avatar_utils import get_avatar_paths
 from .backup_media import media_download_allowed
-from .config import Config, sync_deletions_edits_window
+from .downloaded_video_thumbnails import store_downloaded_video_thumbnail
+from .config import Config, sync_deletions_edits_older_budget, sync_deletions_edits_window
 from .custom_emoji import (
     CUSTOM_EMOJI_BATCH,
     fetch_custom_emoji,
@@ -50,6 +51,7 @@ from .custom_emoji import (
 from .db import DatabaseAdapter, create_adapter
 from .media_integrity import check_complete_download, declared_document_size, visible_media_root
 from .message_utils import (
+    account_deleted,
     compute_file_hash,
     download_and_shard_media,
     extract_extended_media_details,
@@ -876,6 +878,12 @@ class TelegramListener:
                     resolved = os.path.realpath(file_path)
                 content_hash = compute_file_hash(resolved) if os.path.exists(resolved) else None
 
+            # The video's 320px still: Telegram's own thumbnail, else an ffmpeg
+            # frame. Best effort; the viewer makes one on request otherwise.
+            await store_downloaded_video_thumbnail(
+                self.client, message, os.path.join(chat_media_dir, file_name), self.config.media_path, media_type
+            )
+
             # Return the path as stored in DB (relative to media root)
             return f"{self.config.media_path}/{chat_id}/{file_name}", file_name, content_hash
 
@@ -890,7 +898,13 @@ class TelegramListener:
         pass records them.
         """
         days = sync_deletions_edits_window(self.config)
-        if self.config.sync_deletions_edits is True and days > 0:
+        if self.config.sync_deletions_edits is True and days > 0 and sync_deletions_edits_older_budget(self.config) > 0:
+            recovery = (
+                f"SYNC_DELETIONS_EDITS is on with SYNC_DELETIONS_EDITS_DAYS={days:g}, so the next backup "
+                f"records those posted in the last {days:g} days; older ones when the rotation "
+                "(SYNC_DELETIONS_EDITS_OLDER_PER_RUN) reaches them"
+            )
+        elif self.config.sync_deletions_edits is True and days > 0:
             recovery = (
                 f"SYNC_DELETIONS_EDITS is on with SYNC_DELETIONS_EDITS_DAYS={days:g}, so the next backup "
                 f"records those posted in the last {days:g} days; older ones only on a full pass "
@@ -1391,6 +1405,7 @@ class TelegramListener:
                         "username": getattr(chat_entity, "username", None),
                         "first_name": getattr(chat_entity, "first_name", None),
                         "last_name": getattr(chat_entity, "last_name", None),
+                        "account_deleted": account_deleted(chat_entity),
                     }
                     await self.db.upsert_chat(chat_data)
 
@@ -1416,6 +1431,7 @@ class TelegramListener:
                         "last_name": sender.last_name,
                         "phone": sender.phone,
                         "is_bot": sender.bot,
+                        "account_deleted": account_deleted(sender),
                     }
                     await self.db.upsert_user(user_data)
                     sender_user = user_data
@@ -1679,6 +1695,8 @@ class TelegramListener:
                                 "type": "channel" if hasattr(entity, "broadcast") else "group",
                                 "title": getattr(entity, "title", None),
                                 "username": getattr(entity, "username", None),
+                                # A fresh entity, so it reports the deletion too.
+                                "account_deleted": account_deleted(entity),
                             }
                             await self.db.upsert_chat(chat_data)
                             logger.info(f"✅ Chat {chat_id} metadata updated")
