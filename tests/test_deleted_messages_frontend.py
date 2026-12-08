@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from frontend_node_harness import ENGLISH_T
 
 from src.web import dependencies as deps
 from src.web.dependencies import UserContext
@@ -58,7 +59,7 @@ const formatDateFull = d => d;
 const formatTime = d => d;
 let reloads = 0, versionBumps = 0;
 """
-    source = prelude + _block() + "\n(async () => {\n" + program + "\n})().catch(e => { console.error(e); process.exit(1) });"
+    source = prelude + ENGLISH_T + _block() + "\n(async () => {\n" + program + "\n})().catch(e => { console.error(e); process.exit(1) });"
     with tempfile.TemporaryDirectory() as tmp:
         script = Path(tmp) / "deleted.js"
         script.write_text(source, encoding="utf-8")
@@ -130,8 +131,8 @@ def test_the_template_draws_the_pill_the_head_and_the_filter():
     assert '<div v-else class="message-bubble group relative' in HTML
     assert "msg.is_deleted ? 'is-deleted' : ''" in HTML
     assert 'class="deleted-head-row"' in HTML
-    assert '@click.stop="foldDeletedMessage(msg)">Hide</button>' in HTML
-    assert '@click.stop="showDeletedInChat(msg)">Show in chat</button>' in HTML
+    assert '@click.stop="foldDeletedMessage(msg)">{{ t(\'Hide\') }}</button>' in HTML
+    assert '@click.stop="showDeletedInChat(msg)">{{ t(\'Show in chat\') }}</button>' in HTML
     # The time is the send time again: the old "deleted" word beside it is gone.
     assert """:title="formatMetadataTimestampTitle('Deleted', msg.deleted_at)">deleted</span>""" not in HTML
     assert 'v-if="deletedOnly" class="flex items-center gap-2.5' in HTML

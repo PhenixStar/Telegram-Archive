@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
+from frontend_node_harness import ENGLISH_T
 
 from src.message_utils import METADATA_ONLY_MEDIA_TYPES
 from src.web import dependencies as deps
@@ -85,7 +86,7 @@ const getMediaUrl = msg => { const p = msg.media.file_path.split('/'); const f =
 const PEER_COLORS = ['#a', '#b', '#c'];
 const NOW = Date.parse('2026-03-01T13:00:00Z');
 """
-    source = prelude + _block() + "\n(() => {\n" + program + "\n})()"
+    source = prelude + ENGLISH_T + _block() + "\n(() => {\n" + program + "\n})()"
     with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as handle:
         handle.write(source)
         script = handle.name

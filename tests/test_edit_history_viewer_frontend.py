@@ -16,6 +16,7 @@ import tempfile
 from pathlib import Path
 
 import pytest
+from frontend_node_harness import ENGLISH_T
 
 INDEX_HTML = Path(__file__).resolve().parents[1] / "src" / "web" / "templates" / "index.html"
 HTML = INDEX_HTML.read_text(encoding="utf-8")
@@ -88,7 +89,7 @@ def _between(start: str, end: str) -> str:
 def _run(program: str, *, timeline: bool = False) -> None:
     if not NODE:
         pytest.skip("node is required to run the viewer helpers")
-    source = PRELUDE + _between(HELPERS_START, HELPERS_END)
+    source = PRELUDE + ENGLISH_T + _between(HELPERS_START, HELPERS_END)
     if timeline:
         source += _between(TIMELINE_START, TIMELINE_END)
     source += "\n;(async () => {\n" + program + "\n})().catch(e => { console.error(e); process.exit(1) });"
@@ -283,7 +284,7 @@ def test_the_template_draws_the_pencil_the_peek_and_the_filter():
     assert '@click.stop="onEditMarkClick(msg)"' in HTML
     assert '@pointerdown="onEditMarkPointerDown(msg, $event)"' in HTML
     assert 'class="edit-peek" role="tooltip"' in HTML
-    assert "See all {{ editPeekVersionCount }} versions" in HTML
+    assert "{{ t('See all {count} versions', { count: editPeekVersionCount ?? '' }) }}" in HTML
     assert 'v-for="entry in versionEntries"' in HTML
     assert 'v-html="entry.html"' in HTML
     assert 'v-if="editedOnly" class="flex items-center gap-2.5' in HTML

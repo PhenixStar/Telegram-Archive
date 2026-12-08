@@ -7,9 +7,10 @@ stubbed browser objects. Template checks pin where they are wired in.
 
 import re
 
-from frontend_node_harness import block, run_node, template
+from frontend_node_harness import ENGLISH_T, block, run_node, template
 
-LINK_PRELUDE = r"""
+LINK_PRELUDE = (
+    r"""
 "use strict";
 const assert = require('node:assert/strict');
 const ref = value => ({ value });
@@ -21,6 +22,9 @@ const history = {
 };
 const TOASTS = [];
 const showToast = (message) => TOASTS.push(message);
+"""
+    + ENGLISH_T
+    + r"""
 const console = { log: () => {}, error: () => {}, warn: () => {} };
 const chats = ref([]);
 const jumpTarget = ref({ chatId: 1, id: 2 });
@@ -63,6 +67,7 @@ const selectTopic = async (chat, topic, opts = {}) => {
     return opts.targetRow ? OUTCOME : undefined;
 };
 """
+)
 
 
 def _link_script(body: str) -> str:
