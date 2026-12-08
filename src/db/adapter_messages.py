@@ -2069,13 +2069,16 @@ class MessageMixin:
             changed = True
         return json.dumps(raw) if changed else None
 
-    async def get_unflagged_edit_ids(self, chat_id: int) -> set[int]:
+    async def get_unflagged_edit_ids(self, chat_id: int, id_range: tuple[int, int] | None = None) -> set[int]:
         """IDs of a chat's messages with ``edit_date`` set and no ``edit_hide`` flag.
 
         These rows were archived before migration 021 kept the flag. The sync
         pass fills the flag for them from the message it already fetched when
         the edit_date matches, so a reaction Telegram hid stops showing as an
         edit. The set shrinks to nothing as the flags are filled.
+
+        ``id_range`` (lowest, highest), both inclusive, keeps only the ids of one
+        slice: the rotating older-message pass reads a slice, not the chat.
         """
         async with self.db_manager.async_session_factory() as session:
             stmt = select(Message.id).where(
@@ -2086,6 +2089,8 @@ class MessageMixin:
                     or_(Message.is_deleted == 0, Message.is_deleted.is_(None)),
                 )
             )
+            if id_range is not None:
+                stmt = stmt.where(Message.id.between(id_range[0], id_range[1]))
             result = await session.execute(stmt)
             return {row.id for row in result}
 
@@ -2663,12 +2668,26 @@ class MessageMixin:
                 "last_message_date": last_message.isoformat() if last_message else None,
             }
 
-    async def get_messages_sync_data(self, chat_id: int, since: datetime | None = None) -> dict[int, str | None]:
+    async def get_messages_sync_data(
+        self,
+        chat_id: int,
+        since: datetime | None = None,
+        *,
+        before: datetime | None = None,
+        below_id: int | None = None,
+        limit: int | None = None,
+    ) -> dict[int, str | None]:
         """Get message IDs and their edit dates for sync checking.
 
         ``since`` (naive UTC, like ``Message.date``) keeps only messages posted at
         or after it, highest id first (SYNC_DELETIONS_EDITS_DAYS). None returns
         every stored message.
+
+        ``before`` is the other side of that window: only messages posted before
+        it, highest id first, for the rotating full pass
+        (SYNC_DELETIONS_EDITS_OLDER_PER_RUN). ``below_id`` resumes that pass under
+        its cursor (ids strictly below it) and ``limit`` caps the slice to the
+        run's remaining budget.
         """
         async with self.db_manager.async_session_factory() as session:
             # Exclude soft-deleted rows so sync doesn't re-check them. The is_(None) arm is
@@ -2677,7 +2696,17 @@ class MessageMixin:
                 and_(Message.chat_id == chat_id, or_(Message.is_deleted == 0, Message.is_deleted.is_(None)))
             )
             if since is not None:
-                stmt = stmt.where(Message.date >= since).order_by(Message.id.desc())
+                stmt = stmt.where(Message.date >= since)
+            if before is not None:
+                stmt = stmt.where(Message.date < before)
+            if below_id is not None:
+                stmt = stmt.where(Message.id < below_id)
+            # A filtered or capped read walks down from the newest id: a LIMIT
+            # with no order would return an arbitrary slice.
+            if since is not None or before is not None or below_id is not None or limit is not None:
+                stmt = stmt.order_by(Message.id.desc())
+            if limit is not None:
+                stmt = stmt.limit(limit)
             result = await session.execute(stmt)
             return {row.id: row.edit_date for row in result}
 

@@ -40,7 +40,7 @@ from telethon.utils import get_peer_id
 
 from .avatar_utils import get_avatar_paths
 from .backup_media import media_download_allowed
-from .config import Config, sync_deletions_edits_window
+from .config import Config, sync_deletions_edits_older_budget, sync_deletions_edits_window
 from .custom_emoji import (
     CUSTOM_EMOJI_BATCH,
     fetch_custom_emoji,
@@ -891,7 +891,13 @@ class TelegramListener:
         pass records them.
         """
         days = sync_deletions_edits_window(self.config)
-        if self.config.sync_deletions_edits is True and days > 0:
+        if self.config.sync_deletions_edits is True and days > 0 and sync_deletions_edits_older_budget(self.config) > 0:
+            recovery = (
+                f"SYNC_DELETIONS_EDITS is on with SYNC_DELETIONS_EDITS_DAYS={days:g}, so the next backup "
+                f"records those posted in the last {days:g} days; older ones when the rotation "
+                "(SYNC_DELETIONS_EDITS_OLDER_PER_RUN) reaches them"
+            )
+        elif self.config.sync_deletions_edits is True and days > 0:
             recovery = (
                 f"SYNC_DELETIONS_EDITS is on with SYNC_DELETIONS_EDITS_DAYS={days:g}, so the next backup "
                 f"records those posted in the last {days:g} days; older ones only on a full pass "

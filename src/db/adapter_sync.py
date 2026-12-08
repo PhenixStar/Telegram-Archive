@@ -543,6 +543,51 @@ class SyncMixin:
             await session.execute(stmt)
             await session.commit()
 
+    async def get_full_sync_rotation(self) -> dict[int, tuple[int | None, datetime | None]]:
+        """``{chat_id: (full_sync_cursor, full_sync_completed_at)}`` for SYNC_DELETIONS_EDITS_OLDER_PER_RUN.
+
+        Every sync_status row; the caller keeps the chats its run backs up. A
+        chat with no row has never started a pass.
+        """
+        async with self.db_manager.async_session_factory() as session:
+            stmt = select(SyncStatus.chat_id, SyncStatus.full_sync_cursor, SyncStatus.full_sync_completed_at)
+            result = await session.execute(stmt)
+            return {row.chat_id: (row.full_sync_cursor, row.full_sync_completed_at) for row in result}
+
+    @retry_on_locked()
+    async def save_full_sync_progress(
+        self, chat_id: int, *, cursor: int | None, completed_at: datetime | None = None
+    ) -> None:
+        """Move the rotating full pass of one chat.
+
+        With ``completed_at`` None the pass is still running: ``cursor`` is the
+        lowest id it has checked, and the completion time stays as it is. With
+        ``completed_at`` set the pass reached the oldest message: it is recorded
+        and the cursor goes back to None, so the next pass starts at the top.
+        Upserts, so a chat archived before it had a sync_status row (an import)
+        gets one with the same zero counters a first backup would write; the
+        backup reads a zero last_message_id exactly like a missing row.
+        """
+        from sqlalchemy.dialects.postgresql import insert as pg_insert
+        from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+        async with self.db_manager.async_session_factory() as session:
+            values = {
+                "chat_id": chat_id,
+                "last_message_id": 0,
+                "message_count": 0,
+                "full_sync_cursor": None if completed_at is not None else cursor,
+                "full_sync_completed_at": completed_at,
+            }
+            insert = sqlite_insert if self._is_sqlite else pg_insert
+            stmt = insert(SyncStatus).values(**values)
+            set_ = {"full_sync_cursor": stmt.excluded.full_sync_cursor}
+            if completed_at is not None:
+                set_["full_sync_completed_at"] = stmt.excluded.full_sync_completed_at
+            stmt = stmt.on_conflict_do_update(index_elements=["chat_id"], set_=set_)
+            await session.execute(stmt)
+            await session.commit()
+
     # ========== Gap Detection ==========
 
     async def detect_message_gaps(self, chat_id: int, threshold: int = 50) -> list[tuple[int, int, int]]:
