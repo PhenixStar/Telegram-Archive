@@ -40,7 +40,6 @@ from telethon.utils import get_peer_id
 
 from .avatar_utils import get_avatar_paths
 from .backup_media import media_download_allowed
-from .downloaded_video_thumbnails import store_downloaded_video_thumbnail
 from .config import Config, sync_deletions_edits_older_budget, sync_deletions_edits_window
 from .custom_emoji import (
     CUSTOM_EMOJI_BATCH,
@@ -49,6 +48,7 @@ from .custom_emoji import (
     note_message_custom_emoji,
 )
 from .db import DatabaseAdapter, create_adapter
+from .downloaded_video_thumbnails import store_downloaded_video_thumbnail
 from .media_integrity import check_complete_download, declared_document_size, visible_media_root
 from .message_utils import (
     account_deleted,
