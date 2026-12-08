@@ -322,7 +322,7 @@ async def _post_backup_watcher() -> None:
             if backup_changed and _media_root:
                 try:
                     from .thumbnails import pregenerate_video_thumbnails
-                    count = await pregenerate_video_thumbnails(_media_root, size=400, max_items=200)
+                    count = await pregenerate_video_thumbnails(_media_root, max_items=200)
                     if count:
                         logger.info("Post-backup thumbnails: %d generated", count)
                 except Exception as e:

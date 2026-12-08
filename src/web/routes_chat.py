@@ -1068,7 +1068,7 @@ async def get_chat_media(
                 folder, filename = parts
                 ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
                 if ext in THUMBNAIL_EXTENSIONS:
-                    item["thumb_url"] = f"/media/thumb/200/{folder}/{filename}"
+                    item["thumb_url"] = f"/media/thumb/320/{folder}/{filename}"
                 else:
                     item["thumb_url"] = None
             else:

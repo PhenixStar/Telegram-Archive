@@ -40,6 +40,7 @@ from telethon.utils import get_peer_id
 
 from .avatar_utils import get_avatar_paths
 from .backup_media import media_download_allowed
+from .downloaded_video_thumbnails import store_downloaded_video_thumbnail
 from .config import Config, sync_deletions_edits_older_budget, sync_deletions_edits_window
 from .custom_emoji import (
     CUSTOM_EMOJI_BATCH,
@@ -876,6 +877,12 @@ class TelegramListener:
                 if os.path.islink(file_path):
                     resolved = os.path.realpath(file_path)
                 content_hash = compute_file_hash(resolved) if os.path.exists(resolved) else None
+
+            # The video's 320px still: Telegram's own thumbnail, else an ffmpeg
+            # frame. Best effort; the viewer makes one on request otherwise.
+            await store_downloaded_video_thumbnail(
+                self.client, message, os.path.join(chat_media_dir, file_name), self.config.media_path, media_type
+            )
 
             # Return the path as stored in DB (relative to media root)
             return f"{self.config.media_path}/{chat_id}/{file_name}", file_name, content_hash

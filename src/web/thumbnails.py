@@ -1,7 +1,16 @@
 """On-demand thumbnail generation with disk caching.
 
-Generates WebP thumbnails at whitelisted sizes, stored under
+Generates WebP thumbnails at whitelisted sizes. Photos and video stills share
+one 320px cache, {media_root}/.thumbs/320/{folder}/{filename}.webp, keyed by the
+full file name so ``clip.jpg`` and ``clip.mp4`` never collide. The 200 and 400
+URL sizes are aliases for it, kept for clients that still ask for them. The
+other sizes (64, 800) keep their own stem-keyed caches,
 {media_root}/.thumbs/{size}/{folder}/{stem}.webp.
+
+The cache written before the 320 size existed is left in place and never swept.
+A 400px video still from it is downscaled into the 320 cache the first time the
+clip's thumbnail is asked for, when its stem names no other media in the
+folder; every other old entry (200px, 400px photos) is no longer read.
 Pillow runs in a thread executor to avoid blocking the async event loop.
 
 Features:
@@ -14,6 +23,7 @@ Features:
 
 import asyncio
 import base64
+import hashlib
 import logging
 import os
 import shutil
@@ -25,13 +35,18 @@ from pathlib import Path
 
 from PIL import Image, ImageFilter
 
+from .media_utils import THUMBNAIL_EXTENSIONS
+
 logger = logging.getLogger(__name__)
 
 # Limit decompression to prevent pixel-bomb OOM attacks (~50 megapixels)
 Image.MAX_IMAGE_PIXELS = 50_000_000
 
-ALLOWED_SIZES: set[int] = {64, 200, 400, 800}
-QUALITY_MAP: dict[int, int] = {64: 55, 200: 72, 400: 80, 800: 85}
+# The one size photos and video stills are cached at; 200 and 400 are URL aliases.
+THUMBNAIL_SIZE = 320
+_ALIAS_SIZES: frozenset[int] = frozenset({200, 400})
+ALLOWED_SIZES: set[int] = {64, 200, THUMBNAIL_SIZE, 400, 800}
+QUALITY_MAP: dict[int, int] = {64: 55, 200: 72, THUMBNAIL_SIZE: 80, 400: 80, 800: 85}
 _MAX_SOURCE_BYTES = 50 * 1024 * 1024  # 50 MB
 # Peak decode memory follows pixel count, not compressed size, so the byte gate
 # above cannot bound it: a 12000x8000 PNG of flat colour is a few hundred KB on
@@ -125,12 +140,75 @@ def _is_video(filename: str) -> bool:
     return Path(filename).suffix.lower() in _VIDEO_EXTENSIONS
 
 
+def _cache_size(size: int) -> int:
+    """The cache tier a requested size is served from: 200 and 400 share the 320 cache."""
+    return THUMBNAIL_SIZE if size in _ALIAS_SIZES else size
+
+
+def _thumb_filename(filename: str) -> str:
+    """The 320 cache name: the full media name plus ``.webp``.
+
+    The original extension tells media such as ``clip.jpg`` and ``clip.mp4``
+    apart. A name already at the filesystem's 255-byte limit would overflow it
+    with the suffix, so such a name is replaced by its SHA-256.
+    """
+    name = Path(filename).name
+    encoded = os.fsencode(name)
+    if len(encoded) + len(".webp") > 255:
+        name = hashlib.sha256(encoded).hexdigest()
+    return f"{name}.webp"
+
+
 def _thumb_path(
     media_root: Path, size: int, folder: str, filename: str, ext: str = ".webp",
 ) -> Path:
-    """Build the cache path for a thumbnail."""
+    """Build the cache path of one cache tier.
+
+    ``size`` names the tier as stored: 320 is the shared full-name cache, every
+    other size (including the pre-320 200 and 400 entries) is keyed by stem.
+    Requests map their size to a tier with ``_cache_size`` first.
+    """
+    if size == THUMBNAIL_SIZE:
+        return media_root / ".thumbs" / str(size) / folder / _thumb_filename(filename)
     stem = Path(filename).stem
     return media_root / ".thumbs" / str(size) / folder / f"{stem}{ext}"
+
+
+def _legacy_still_is_unambiguous(folder: Path, filename: str) -> bool:
+    """True when no other thumbnail-able media in ``folder`` shares ``filename``'s stem.
+
+    The pre-320 cache is keyed by stem, so its entry for ``clip.mp4`` may as
+    well be the still of ``clip.jpg``. An unreadable folder proves nothing.
+    """
+    prefix = f"{Path(filename).stem}."
+    try:
+        with os.scandir(folder) as entries:
+            return not any(
+                entry.name != filename
+                and entry.name.startswith(prefix)
+                and entry.name[len(prefix):].lower() in THUMBNAIL_EXTENSIONS
+                for entry in entries
+            )
+    except OSError:
+        return False
+
+
+def _resize_legacy_thumb_sync(source: Path, dest: Path, size: int) -> bool:
+    """Downscale a pre-320 cached still into ``dest`` instead of decoding the video again."""
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with Image.open(source) as img:
+            if _exceeds_pixel_cap(img):
+                return False
+            img.load()
+            if img.mode not in ("RGB", "RGBA"):
+                img = img.convert("RGB")
+            img.thumbnail((size, size), Image.LANCZOS)
+            _save_webp_atomic(img, dest, QUALITY_MAP.get(size, 80))
+        return True
+    except Exception as e:
+        logger.debug("Legacy thumbnail resize failed for %s: %s", source, e)
+        return False
 
 
 def cached_thumbnail_paths(media_root: Path, relative_path: str) -> list[Path]:
@@ -145,6 +223,8 @@ def cached_thumbnail_paths(media_root: Path, relative_path: str) -> list[Path]:
     if not filename:
         return []
     stem = Path(filename).stem
+    # Every tier as stored, including the pre-320 200 and 400 entries a deploy
+    # left in place, so removing media also clears what older versions cached.
     candidates = [_thumb_path(media_root, size, folder, filename) for size in sorted(ALLOWED_SIZES)]
     candidates.append(media_root / ".thumbs" / "lqip" / folder / f"{stem}.b64")
     thumbs_root = (media_root / ".thumbs").resolve()
@@ -212,6 +292,7 @@ async def ensure_thumbnail(
 
     Returns None when the request is invalid or generation fails.
     Includes path traversal protection and mtime-based cache invalidation.
+    The 200 and 400 sizes are served from the 320 cache.
     """
     if size not in ALLOWED_SIZES:
         return None
@@ -223,6 +304,7 @@ async def ensure_thumbnail(
         return None
     _, source = resolved
 
+    size = _cache_size(size)
     dest = _thumb_path(media_root, size, folder, filename).resolve()
     thumbs_root = (media_root / ".thumbs").resolve()
     if not dest.is_relative_to(thumbs_root):
@@ -294,27 +376,33 @@ def _generate_video_sync(source: Path, dest: Path, size: int) -> bool:
 
 
 async def ensure_video_thumbnail(
-    media_root: Path, size: int, folder: str, filename: str,
+    media_root: Path, size: int, folder: str, filename: str, *, generate: bool = True,
 ) -> Path | None:
-    """Generate a thumbnail from a video file's first frame.
+    """Return a video's still, from the cache or from its first frame.
 
-    Returns None if ffmpeg is unavailable, the file is not a video,
-    or generation fails. Never raises.
+    The 200 and 400 sizes are served from the 320 cache. A 320 still missing
+    from the cache is first made by downscaling the clip's pre-320 400px still,
+    when that one is fresh and its stem names no other media in the folder;
+    only then does ffmpeg decode the clip. With ``generate=False`` nothing is
+    written: the 320 still is returned when cached, else the usable 400px one
+    as it is, else None.
+
+    Returns None if the file is not a video, generation fails, or ffmpeg is
+    unavailable and no cached still exists. Never raises.
     """
     if size not in ALLOWED_SIZES:
         return None
     if not _is_video(filename):
         return None
-    if not shutil.which("ffmpeg"):
-        return None
 
     resolved = _validate_traversal(media_root, folder, filename)
     if resolved is None:
         return None
-    _, source = resolved
+    media_root_resolved, source = resolved
 
-    dest = _thumb_path(media_root, size, folder, filename).resolve()
+    size = _cache_size(size)
     thumbs_root = (media_root / ".thumbs").resolve()
+    dest = _thumb_path(media_root, size, folder, filename).resolve()
     if not dest.is_relative_to(thumbs_root):
         return None
 
@@ -323,12 +411,31 @@ async def ensure_video_thumbnail(
     if not source.exists():
         return None
 
+    legacy = None
+    if size == THUMBNAIL_SIZE:
+        candidate = _thumb_path(media_root, 400, folder, filename).resolve()
+        source_folder = (media_root / folder).resolve()
+        if (
+            candidate.is_relative_to(thumbs_root)
+            and source_folder.is_relative_to(media_root_resolved)
+            and candidate.is_file()
+            and _is_cache_fresh(source, candidate)
+            and await asyncio.to_thread(_legacy_still_is_unambiguous, source_folder, filename)
+        ):
+            legacy = candidate
+    if not generate:
+        return legacy
+
     failure_key = (size, str(source))
     if _failure_cached(failure_key):
         return None
 
     loop = asyncio.get_running_loop()
     async with _THUMB_SEMAPHORE:
+        if legacy is not None and await loop.run_in_executor(None, _resize_legacy_thumb_sync, legacy, dest, size):
+            return dest
+        if not shutil.which("ffmpeg"):
+            return None
         ok = await loop.run_in_executor(None, _generate_video_sync, source, dest, size)
     if not ok:
         _record_failure(failure_key)
@@ -407,13 +514,17 @@ async def generate_lqip_base64(
 # ---------------------------------------------------------------------------
 
 async def pregenerate_video_thumbnails(
-    media_root: Path, size: int = 400, max_items: int = 200,
+    media_root: Path, size: int = THUMBNAIL_SIZE, max_items: int = 200,
 ) -> int:
     """Scan media directories for videos without cached thumbnails and generate them.
 
     Returns count of newly generated thumbnails.
     Intended to be called post-backup so the viewer has poster images ready.
+    A video that still has its pre-320 400px still counts as cached here: that
+    one is migrated when the video is first viewed, so this scan never turns
+    into a background re-encode of the whole archive.
     """
+    size = _cache_size(size)
     if not shutil.which("ffmpeg"):
         logger.warning("ffmpeg not found — skipping video thumbnail pre-generation")
         return 0
@@ -437,6 +548,8 @@ async def pregenerate_video_thumbnails(
             dest = _thumb_path(media_root, size, folder, filename)
             if dest.exists():
                 continue  # already cached
+            if size == THUMBNAIL_SIZE and _thumb_path(media_root, 400, folder, filename).exists():
+                continue  # a pre-320 still, migrated on first view
 
             thumb = await ensure_video_thumbnail(media_root, size, folder, filename)
             if thumb:

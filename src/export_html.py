@@ -1258,10 +1258,11 @@ def resolve_media_source(file_path: str | None, media_root: Path | None) -> Path
 
 
 async def video_poster(media: dict, media_root: Path, may_generate: bool) -> Path | None:
-    """The viewer's own 400px thumbnail of a video, from its cache, as the export's poster.
+    """The viewer's own 320px still of a video, from its cache, as the export's poster.
 
-    With ``may_generate`` False (the export spent its poster time) only a
-    thumbnail already in the cache is taken.
+    With ``may_generate`` False (the export spent its poster time) nothing is
+    generated: the cached 320 still is taken, or else the clip's pre-320 400px
+    still when it can only belong to this clip.
     """
     from .web import thumbnails
 
@@ -1269,10 +1270,9 @@ async def video_poster(media: dict, media_root: Path, may_generate: bool) -> Pat
     folder, _, filename = (relative or "").rpartition("/")
     if not folder:
         return None
-    if may_generate:
-        return await thumbnails.ensure_video_thumbnail(media_root, 400, folder, filename)
-    cached = thumbnails._thumb_path(media_root, 400, folder, filename)
-    return cached if await asyncio.to_thread(cached.is_file) else None
+    return await thumbnails.ensure_video_thumbnail(
+        media_root, thumbnails.THUMBNAIL_SIZE, folder, filename, generate=may_generate
+    )
 
 
 @dataclass(frozen=True)
