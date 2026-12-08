@@ -29,6 +29,10 @@ let stopHoldingJumpTarget = () => { holdStops += 1; };
 let appGuardSuppressed = false;
 let guardSyncs = 0;
 const syncAppGuard = () => { guardSyncs += 1; };
+// The search walk a view pick ends (none here).
+let walkPicking = false;
+const hitWalk = ref(null);
+const endHitWalk = () => { hitWalk.value = null; };
 // Test-controlled server and selectChat.
 let CHAT_STATUS = 200;
 let CHAT_THROWS = false;
@@ -278,11 +282,13 @@ assert.equal(TOASTS.length, 1);
 
 def test_a_topic_window_pages_by_the_topics_own_cursors() -> None:
     html = template()
+    window = html[html.index("const fetchTopicWindow = async (chatId, topicId, row) => {") :][:900]
+    assert "topic_id=${topicId}" in window
+    assert "before_date=${date}&before_id=${Number(row.id) + 1}" in window
+    assert "after_date=${date}&after_id=${Number(row.id)}" in window
     start = html.index("const selectTopic = async (chat, topic, opts = {}) => {")
     topic = html[start : html.index("const folderFilterLabel", start)]
-    assert "topic_id=${topic.id}" in topic
-    assert "before_date=${date}&before_id=${Number(row.id) + 1}" in topic
-    assert "after_date=${date}&after_id=${Number(row.id)}" in topic
+    assert "await fetchTopicWindow(chat.id, topic.id, row)" in topic
     assert "return found ? 'landed' : 'missing'" in topic
     newer = html[html.index("const loadNewerMessages = async () => {") :][:1500]
     assert "url += `&topic_id=${nav.topicId}`" in newer, "a topic's newer pages stay in the topic"

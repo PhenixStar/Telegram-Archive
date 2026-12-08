@@ -83,7 +83,13 @@ class TagSearchMixin:
         and ``truncated`` turns True so the UI can say the search was cut
         short.
 
-        Returns ``{"results": [...], "has_more": bool, "truncated": bool}``;
+        Returns ``{"results": [...], "has_more": bool, "truncated": bool,
+        "total": int | None, "total_capped": bool | None}``. ``total`` is the
+        number of matches inside the scan cap, counted on the first page
+        (``offset=0``) only, with the same predicate and the same chat
+        restriction as the rows; ``total_capped`` says the scan stopped at the
+        cap before the table ended, so the real number may be larger. Later
+        pages answer None for both, so paging costs what it did before;
         rows carry message id/date/text/is_outgoing/sender_name plus
         chat_id/chat_title/chat_type so the viewer can jump straight to the
         message.
@@ -94,7 +100,11 @@ class TagSearchMixin:
         flags = re.IGNORECASE if tag.startswith("#") else 0
         boundary = re.compile(rf"(?<![\w#$]){re.escape(tag)}(?!\w)", flags)
         escaped = tag.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
-        needed = offset + limit + 1  # one extra row proves has_more
+        # The first page collects every match inside the scan cap: the viewer
+        # reads the total there, once per query. Later pages (offset paging
+        # re-scans from the top) stop at the row that proves has_more.
+        counting = offset == 0
+        needed = scan_cap if counting else offset + limit + 1
         matched: list[dict[str, Any]] = []
         scanned = 0
         cursor: tuple[Any, ...] | None = None
@@ -108,6 +118,7 @@ class TagSearchMixin:
                         Message.id,
                         Message.date,
                         Message.text,
+                        Message.reply_to_top_id,
                         Message.is_outgoing,
                         Message.sender_name,
                         Message.chat_id,
@@ -130,7 +141,10 @@ class TagSearchMixin:
                 order_cols = (Message.date, Message.chat_id, Message.id)
                 if cursor is not None:
                     stmt = stmt.where(tuple_(*order_cols) < cursor)
-                stmt = stmt.order_by(*(col.desc() for col in order_cols)).limit(chunk)
+                # Never read past the cap: a whole last chunk would let the total
+                # depend on the page size the client asked for.
+                take = min(chunk, scan_cap - scanned)
+                stmt = stmt.order_by(*(col.desc() for col in order_cols)).limit(take)
 
                 rows = (await session.execute(stmt)).mappings().all()
                 scanned += len(rows)
@@ -148,6 +162,7 @@ class TagSearchMixin:
                             "id": row["id"],
                             "date": row["date"].isoformat() if hasattr(row["date"], "isoformat") else row["date"],
                             "text": row["text"],
+                            "reply_to_top_id": row["reply_to_top_id"],
                             "is_outgoing": bool(row["is_outgoing"]),
                             "sender_name": row["sender_name"],
                             "chat_id": row["chat_id"],
@@ -157,16 +172,21 @@ class TagSearchMixin:
                     )
                     if len(matched) >= needed:
                         break
-                if len(rows) < chunk:
+                # A chunk shorter than asked for is the end of the table. On the
+                # first page `needed` is the cap and `take` never reads past it.
+                if len(rows) < take:
                     exhausted = True
                     break
                 cursor = tuple(rows[-1][key] for key in ("date", "chat_id", "id"))
 
-        truncated = not exhausted and scanned >= scan_cap and len(matched) < needed
+        truncated = not exhausted and scanned >= scan_cap and len(matched) <= offset + limit
         return {
             "results": matched[offset : offset + limit],
             "has_more": len(matched) > offset + limit,
             "truncated": truncated,
+            # Only the first page counts; later pages answer None.
+            "total": len(matched) if counting else None,
+            "total_capped": (not exhausted) if counting else None,
         }
 
 

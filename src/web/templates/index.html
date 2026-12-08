@@ -1946,12 +1946,12 @@
                         <div v-if="globalMessageResults.length > 0" class="border-t" style="border-color: var(--tg-border);">
                             <div class="px-3 py-1.5 text-xs font-medium flex items-center justify-between" style="color: var(--tg-muted);">
                                 <span>Messages</span>
-                                <span v-if="globalSearchTotal > globalMessageResults.length" class="text-[10px] opacity-70">{{ globalMessageResults.length }} of {{ globalSearchTotal }}</span>
+                                <span v-if="globalSearchTotal > 0" class="text-[10px] opacity-70">{{ globalSearchTotal }} {{ globalSearchTotal === 1 ? 'message' : 'messages' }}</span>
                             </div>
                             <template v-for="(group, groupName) in groupedMessageResults" :key="groupName">
                                 <div class="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider" style="color: var(--tg-accent); background: var(--tg-hover);">{{ groupName }}</div>
                                 <div v-for="result in group" :key="result.chat_id + '-' + result.id"
-                                    @click="navigateToMessage(result)"
+                                    @click="startGlobalWalk(result)"
                                     class="px-3 py-2 cursor-pointer hover:bg-tg-hover transition-colors border-b" style="border-color: var(--tg-border);">
                                     <div class="flex items-center gap-2 mb-0.5">
                                         <span class="text-xs font-medium truncate" style="color: var(--tg-text);">{{ result.first_name || result.username || 'Unknown' }}</span>
@@ -2065,7 +2065,7 @@
                                 <div class="flex items-center gap-1">
                                     <div class="relative w-20 sm:w-40 md:w-52 lg:w-64">
                                         <input v-model="messageSearchQuery"
-                                            @keydown.enter.prevent="(searchMatchCount > 0 && messageSearchQuery.trim() === lastSearchedQuery) ? navigateSearchMatch($event.shiftKey ? -1 : 1) : searchMessages()"
+                                            @keydown.enter.prevent="onHeaderSearchEnter($event)"
                                             @keydown.escape.prevent="clearHeaderSearch"
                                             type="text" placeholder="Search..."
                                             class="w-full rounded-lg pl-8 sm:pl-10 pr-2 sm:pr-4 py-1.5 sm:py-2 text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 border"
@@ -2077,7 +2077,7 @@
                                         </svg>
                                     </div>
                                     <!-- Match count + nav arrows (separate elements, not inside input) -->
-                                    <template v-if="messageSearchQuery.trim() && lastSearchedQuery">
+                                    <template v-if="messageSearchQuery.trim() && lastSearchedQuery && !hitWalkInContext">
                                         <span class="text-[10px] sm:text-xs whitespace-nowrap" style="color: var(--tg-muted);">
                                             {{ searchMatchCount > 0 ? searchHitLabel : '0' }}
                                         </span>
@@ -2460,21 +2460,46 @@
                         :style="{ opacity: floatingDateVisible ? 1 : 0 }">
                         {{ floatingDate }}
                     </div>
+                    <!-- Search walk: every hit of a search, one at a time, in its chat. -->
+                    <div v-if="hitWalk" role="group" aria-label="Search results"
+                        class="absolute left-1/2 -translate-x-1/2 bottom-16 z-20 flex items-center gap-1 px-2 py-1 rounded-full shadow-lg border text-xs"
+                        style="background: var(--tg-sidebar); border-color: var(--tg-border); color: var(--tg-text);">
+                        <span class="px-1 truncate max-w-[9rem]" style="color: var(--tg-muted);">{{ hitWalk.query }}</span>
+                        <template v-if="!hitWalk.listMode">
+                            <span class="px-1 whitespace-nowrap" aria-live="polite">{{ hitWalkLabel }}</span>
+                            <button type="button" @click="stepHitWalk(1)" :disabled="!canStepHitWalk(1)"
+                                class="p-1.5 rounded-full hover:bg-white/10 disabled:opacity-40"
+                                :title="hitWalk.kind === 'chat' ? 'Older result' : 'Next result'" aria-label="Next result">
+                                <i class="fas fa-chevron-up"></i>
+                            </button>
+                            <button type="button" @click="stepHitWalk(-1)" :disabled="!canStepHitWalk(-1)"
+                                class="p-1.5 rounded-full hover:bg-white/10 disabled:opacity-40"
+                                :title="hitWalk.kind === 'chat' ? 'Newer result' : 'Previous result'" aria-label="Previous result">
+                                <i class="fas fa-chevron-down"></i>
+                            </button>
+                            <button type="button" @click="showHitWalkList" class="px-2 py-1 rounded-full hover:bg-white/10"
+                                style="color: var(--tg-accent);">Show as List</button>
+                        </template>
+                        <button v-else type="button" @click="showHitWalkInChat" class="px-2 py-1 rounded-full hover:bg-white/10"
+                            style="color: var(--tg-accent);">Show in Chat</button>
+                        <button type="button" @click="closeHitWalk" class="p-1.5 rounded-full hover:bg-white/10"
+                            aria-label="Close search results" title="Close"><i class="fas fa-times"></i></button>
+                    </div>
                     <!-- Search bar (absolute overlay at top) -->
                     <div v-show="searchBarVisible" class="absolute top-0 left-0 right-0 flex items-center gap-2 px-3 py-2 border-b shadow-lg" style="background: color-mix(in srgb, var(--tg-sidebar) 50%, white); border-color: color-mix(in srgb, var(--tg-border) 50%, white); z-index: 20;">
                         <button @click="semanticSearchMode = !semanticSearchMode; handleSearchInput()" class="p-1 rounded hover:opacity-80" :style="{ color: semanticSearchMode ? 'var(--tg-accent)' : 'var(--tg-muted)' }" :title="semanticSearchMode ? 'Semantic search (AI)' : 'Text search'">
                             <i :class="semanticSearchMode ? 'fas fa-brain' : 'fas fa-search'" class="text-xs"></i>
                         </button>
-                        <input ref="searchInput" v-model="msgSearchQuery" @input="handleSearchInput" @keydown.enter.prevent="navigateSearchMatch(1)" @keydown.escape.prevent="clearMsgSearch" type="text" :placeholder="semanticSearchMode ? 'Semantic search (find similar meaning)...' : 'Search messages...'" class="flex-1 bg-transparent text-sm outline-none" style="color: var(--tg-text);">
+                        <input ref="searchInput" v-model="msgSearchQuery" @input="handleSearchInput" @keydown.enter.prevent="onOverlaySearchEnter($event)" @keydown.escape.prevent="clearMsgSearch" type="text" :placeholder="semanticSearchMode ? 'Semantic search (find similar meaning)...' : 'Search messages...'" class="flex-1 bg-transparent text-sm outline-none" style="color: var(--tg-text);">
                         <span v-if="semanticSearchLoading" class="text-xs whitespace-nowrap" style="color: var(--tg-accent);"><i class="fas fa-spinner fa-spin"></i></span>
-                        <span v-else-if="msgSearchQuery && !semanticSearchMode && searchMatchCount >= 0" class="text-xs whitespace-nowrap" style="color: var(--tg-muted);">
+                        <span v-else-if="msgSearchQuery && !semanticSearchMode && searchMatchCount >= 0 && !hitWalkInContext" class="text-xs whitespace-nowrap" style="color: var(--tg-muted);">
                             {{ searchMatchCount > 0 ? searchHitLabel : 'No matches' }}
                         </span>
                         <span v-else-if="msgSearchQuery && semanticSearchMode && semanticResults.length > 0" class="text-xs whitespace-nowrap" style="color: var(--tg-muted);">
                             {{ semanticResults.length }} similar
                         </span>
-                        <button v-if="!semanticSearchMode && searchMatchCount > 0" @click="navigateSearchMatch(1)" :disabled="!canStepSearchHit(1)" class="p-1 rounded hover:opacity-80 disabled:opacity-40" style="color: var(--tg-muted);" title="Previous match (older)"><i class="fas fa-chevron-up text-xs"></i></button>
-                        <button v-if="!semanticSearchMode && searchMatchCount > 0" @click="navigateSearchMatch(-1)" :disabled="!canStepSearchHit(-1)" class="p-1 rounded hover:opacity-80 disabled:opacity-40" style="color: var(--tg-muted);" title="Next match (newer)"><i class="fas fa-chevron-down text-xs"></i></button>
+                        <button v-if="!semanticSearchMode && searchMatchCount > 0 && !hitWalkInContext" @click="navigateSearchMatch(1)" :disabled="!canStepSearchHit(1)" class="p-1 rounded hover:opacity-80 disabled:opacity-40" style="color: var(--tg-muted);" title="Previous match (older)"><i class="fas fa-chevron-up text-xs"></i></button>
+                        <button v-if="!semanticSearchMode && searchMatchCount > 0 && !hitWalkInContext" @click="navigateSearchMatch(-1)" :disabled="!canStepSearchHit(-1)" class="p-1 rounded hover:opacity-80 disabled:opacity-40" style="color: var(--tg-muted);" title="Next match (newer)"><i class="fas fa-chevron-down text-xs"></i></button>
                         <button @click="clearMsgSearch" class="p-1 rounded hover:opacity-80" style="color: var(--tg-muted);" title="Close search"><i class="fas fa-times text-xs"></i></button>
                     </div>
                     <!-- Semantic search results overlay -->
@@ -3768,7 +3793,7 @@
             <div role="dialog" aria-modal="true" aria-labelledby="tag-view-title"
                 class="bg-tg-sidebar border border-gray-700 rounded-lg w-full max-w-lg max-h-[80vh] flex flex-col">
                 <div class="flex items-center justify-between p-3 border-b border-gray-700/50">
-                    <span id="tag-view-title" class="font-semibold truncate text-white">{{ tagView.tag }}</span>
+                    <span id="tag-view-title" class="font-semibold truncate text-white">{{ tagView.tag }}<span v-if="tagView.total != null" class="ml-2 text-xs font-normal text-tg-muted">{{ tagView.total }}{{ tagView.total_capped ? '+' : '' }} {{ tagView.total === 1 ? 'message' : 'messages' }}</span></span>
                     <button @click="closeTagView()" aria-label="Close tag search" class="text-gray-400 hover:text-white px-2 text-lg leading-none">&times;</button>
                 </div>
                 <div class="flex border-b border-gray-700/50 text-sm">
@@ -3783,7 +3808,7 @@
                     <div v-if="tagView.loading && !tagView.results.length" class="p-4 text-center text-tg-muted text-sm">Loading…</div>
                     <div v-else-if="tagView.error" class="p-4 text-center text-red-400 text-sm">{{ tagView.error }}</div>
                     <div v-else-if="!tagView.results.length" class="p-4 text-center text-tg-muted text-sm">No messages with {{ tagView.tag }}</div>
-                    <button v-for="r in tagView.results" :key="r.chat_id + ':' + r.id" @click="openTagResult(r)"
+                    <button v-for="(r, i) in tagView.results" :key="r.chat_id + ':' + r.id" @click="openTagResult(r, i)"
                         class="block w-full text-left p-3 border-b border-gray-700/30 hover:bg-white/5">
                         <div class="flex justify-between text-xs text-tg-muted mb-1">
                             <span class="truncate">{{ tagView.tab === 'chat' ? (r.sender_name || '') : r.chat_title }}</span>
@@ -7053,7 +7078,7 @@
                         tag,
                         tab: selectedChat.value ? 'chat' : 'all',
                         results: [], loading: false, has_more: false, truncated: false,
-                        offset: 0, error: null, gen: 0,
+                        offset: 0, error: null, gen: 0, total: null, total_capped: false,
                     }
                     loadTagResults(true)
                 }
@@ -7062,7 +7087,7 @@
                     const view = tagView.value
                     if (!view || view.tab === tab) return
                     if (tab === 'chat' && !selectedChat.value) return
-                    Object.assign(view, { tab, results: [], offset: 0, has_more: false, truncated: false, error: null })
+                    Object.assign(view, { tab, results: [], offset: 0, has_more: false, truncated: false, error: null, total: null, total_capped: false })
                     loadTagResults(true)
                 }
                 const loadTagResults = async (reset) => {
@@ -7092,15 +7117,333 @@
                         view.offset = view.results.length
                         view.has_more = data.has_more
                         view.truncated = Boolean(data.truncated)
+                        // The first page carries the total; later pages answer null.
+                        if (data.total != null) {
+                            view.total = Number(data.total)
+                            view.total_capped = Boolean(data.total_capped)
+                        }
                     } catch (e) {
                         if (current()) view.error = 'Could not load results'
                     } finally {
                         if (current()) view.loading = false
                     }
                 }
-                const openTagResult = (row) => {
+                // A result opens in its chat and starts a walk: the bar steps through
+                // every hit of the tag in this scope, and Show as List comes back here.
+                const openTagResult = (row, index = 0) => {
+                    const view = tagView.value
+                    if (!view) return
+                    startTagWalk(view, index)
+                }
+
+                // ---- Hit walk: every hit of a search, one at a time, each in its chat ----
+                // Four sources share it: the header search and Ctrl+F (kind 'chat': this
+                // chat's text hits, counted by /messages/search-count), a tag view scope
+                // (kind 'tag', /api/tags, total on its first page) and the sidebar's
+                // Messages (kind 'global', /api/search). A step loads the next page of
+                // hits when it passes the loaded ones, then shows the hit in its chat:
+                // scrolled to when it is on screen, else its window loads around it.
+                // Show as List gives each source its list back (the chat's hit list,
+                // the tag view, the sidebar results); Show in Chat comes back.
+                const WALK_PAGE = 50
+                const hitWalk = ref(null)
+                // True while the walk itself opens a chat, so the pick does not end it.
+                let walkPicking = false
+                let walkNavSeq = 0
+                const hitWalkInContext = computed(() => !!hitWalk.value && !hitWalk.value.listMode)
+                const listSearchText = () => {
+                    const walk = hitWalk.value
+                    return walk && walk.kind === 'chat' && walk.source === 'header' && !walk.listMode ? '' : messageSearchQuery.value
+                }
+                const endHitWalk = () => {
+                    walkNavSeq++
+                    hitWalk.value = null
+                }
+                const walkPageUrl = (walk, offset) => {
+                    if (walk.kind === 'chat') {
+                        const params = new URLSearchParams({ search: walk.query, limit: String(WALK_PAGE), offset: String(offset) })
+                        if (walk.topicId) params.set('topic_id', String(walk.topicId))
+                        return `/api/chats/${walk.chatId}/messages?${params}`
+                    }
+                    if (walk.kind === 'tag') {
+                        const params = new URLSearchParams({ scope: walk.tab, limit: String(WALK_PAGE), offset: String(offset) })
+                        if (walk.tab === 'chat') params.set('chat_id', String(walk.chatId))
+                        return `/api/tags/${encodeURIComponent(walk.query)}?${params}`
+                    }
+                    const params = new URLSearchParams({ q: walk.query, limit: String(WALK_PAGE), offset: String(offset) })
+                    return `/api/search?${params}`
+                }
+                // One more page of hits. False when nothing new came (end, failure, or a
+                // newer walk); a failed page stays the reader's to ask for again.
+                const loadWalkPage = async (walk) => {
+                    if (walk.loading || !walk.hasMore) return false
+                    walk.loading = true
+                    const offset = walk.offset
+                    try {
+                        const res = await fetch(walkPageUrl(walk, offset), { credentials: 'include' })
+                        if (!res.ok) throw new Error(`hits ${res.status}`)
+                        const data = await res.json()
+                        if (hitWalk.value !== walk) return false
+                        const rows = Array.isArray(data) ? data : (data.results || [])
+                        walk.offset += rows.length
+                        // A newer match can move a row into the next page: skip repeats
+                        // without reusing the server's offset.
+                        const seen = new Set(walk.hits.map(h => `${h.chat_id ?? walk.chatId}:${h.id}`))
+                        for (const row of rows) {
+                            const key = `${row.chat_id ?? walk.chatId}:${row.id}`
+                            if (!seen.has(key)) { seen.add(key); walk.hits.push(row) }
+                        }
+                        walk.hasMore = walk.kind === 'chat' ? rows.length === WALK_PAGE : Boolean(data.has_more) && rows.length > 0
+                        if (offset === 0 && walk.kind !== 'chat' && data.total != null) {
+                            walk.total = Number(data.total)
+                            walk.capped = Boolean(data.total_capped)
+                        }
+                        walk.error = false
+                        return rows.length > 0
+                    } catch (e) {
+                        if (hitWalk.value === walk) walk.error = true
+                        console.error('Search hits failed:', e?.message || e)
+                        return false
+                    } finally {
+                        if (hitWalk.value === walk) walk.loading = false
+                    }
+                }
+                const loadWalkTotal = async (walk) => {
+                    const params = new URLSearchParams({ search: walk.query })
+                    if (walk.topicId) params.set('topic_id', String(walk.topicId))
+                    try {
+                        const res = await fetch(`/api/chats/${walk.chatId}/messages/search-count?${params}`, { credentials: 'include' })
+                        if (!res.ok) return
+                        const data = await res.json()
+                        if (hitWalk.value === walk) walk.total = Number(data.count)
+                    } catch (e) {
+                        console.warn('Search count failed:', e)
+                    }
+                }
+                // "3 of 704": never less than the hits loaded (newer hits can arrive after
+                // the count); without a total, the loaded hits and a "+" while more remain.
+                const hitWalkLabel = computed(() => {
+                    const walk = hitWalk.value
+                    if (!walk) return ''
+                    if (!walk.hits.length) return walk.loading ? 'Searching…' : (walk.error ? 'Search failed' : 'No results')
+                    const index = walk.index + 1
+                    if (walk.total !== null) {
+                        return `${index} of ${Math.max(walk.total, walk.hits.length)}${walk.capped ? '+' : ''}`
+                    }
+                    return `${index} of ${walk.hits.length}${walk.hasMore ? '+' : ''}`
+                })
+                // dir +1 is the next hit (older for a chat search), -1 the previous one.
+                const canStepHitWalk = (dir) => {
+                    const walk = hitWalk.value
+                    if (!walk || !walk.hits.length) return false
+                    const next = walk.index + dir
+                    return next >= 0 && (next < walk.hits.length || walk.hasMore || walk.error)
+                }
+                // Show one hit in its chat. The current chat (and topic) keeps its pane:
+                // a loaded hit is scrolled to, else the window around it replaces the pane.
+                const showHitInChat = async (walk, row) => {
+                    const chatId = row.chat_id ?? walk.chatId
+                    const chat = selectedChat.value
+                    const nav = currentNav.value
+                    const topicId = nav.type === 'chat' && nav.topicId && nav.topicId !== 'all' ? nav.topicId : null
+                    const sameTopic = topicId === null || Number(row.reply_to_top_id ?? 1) === Number(topicId) || walk.kind === 'chat'
+                    if (!chat || chat.id !== chatId || !sameTopic) {
+                        const target = chats.value.find(c => c.id === chatId) ||
+                            { id: chatId, title: row.chat_title || 'Chat ' + chatId }
+                        walkPicking = true
+                        let opening
+                        try { opening = selectChat(target, { targetMsgId: row.id }) } finally { walkPicking = false }
+                        await opening
+                        return
+                    }
+                    if (messages.value.some(m => m.id === row.id)) {
+                        await scrollToMessage(row.id)
+                        return
+                    }
+                    const myVersion = ++chatVersion
+                    stopMessageRefresh()
+                    loading.value = true
+                    try {
+                        const win = topicId !== null
+                            ? await fetchTopicWindow(chat.id, topicId, row)
+                            : await fetchContextWindow(chat.id, row.id)
+                        if (chatVersion !== myVersion) return
+                        messages.value = win.rows
+                        hasMore.value = win.hasMore
+                        hasMoreNewer.value = win.hasMoreNewer
+                        contextMode.value = win.hasMoreNewer
+                        page.value = 0
+                    } catch (e) {
+                        if (chatVersion !== myVersion) return
+                        console.error('Could not load the hit in its chat', e)
+                        showToast('Could not open that result', 'error')
+                        return
+                    } finally {
+                        if (chatVersion === myVersion) loading.value = false
+                    }
+                    await nextTick()
+                    if (chatVersion !== myVersion) return
+                    setupMessagesScrollObserver()
+                    if (contextMode.value) setupNewerMessagesObserver()
+                    else startMessageRefresh()
+                    await scrollToMessage(row.id)
+                }
+                const goToWalkHit = async (index) => {
+                    const walk = hitWalk.value
+                    if (!walk || index < 0) return
+                    const seq = ++walkNavSeq
+                    let guard = 0
+                    while (index >= walk.hits.length && (walk.hasMore || walk.error) && guard++ < 200) {
+                        if (walk.error) { walk.error = false; walk.hasMore = true }
+                        if (!(await loadWalkPage(walk))) break
+                        if (seq !== walkNavSeq || hitWalk.value !== walk) return
+                    }
+                    if (seq !== walkNavSeq || hitWalk.value !== walk) return
+                    const row = walk.hits[Math.min(index, walk.hits.length - 1)]
+                    if (!row) return
+                    walk.index = walk.hits.indexOf(row)
+                    await showHitInChat(walk, row)
+                }
+                const stepHitWalk = (dir) => {
+                    if (!canStepHitWalk(dir)) return
+                    return goToWalkHit(hitWalk.value.index + dir)
+                }
+                const startWalk = async (fields, firstHits = null, index = 0) => {
+                    walkNavSeq++
+                    hitWalk.value = {
+                        kind: 'chat', source: null, query: '', tab: null, chatId: null, topicId: null,
+                        hits: [], offset: 0, hasMore: true, total: null, capped: false,
+                        index: 0, loading: false, error: false, listMode: false,
+                        ...fields,
+                    }
+                    const walk = hitWalk.value
+                    if (firstHits) {
+                        walk.hits = firstHits.rows.slice()
+                        walk.offset = firstHits.offset
+                        walk.hasMore = firstHits.hasMore
+                        walk.total = firstHits.total
+                        walk.capped = Boolean(firstHits.capped)
+                    }
+                    return walk
+                }
+                // A chat search: the bar walks every hit of this chat (or topic), newest first.
+                const startChatWalk = async (query, source) => {
+                    const chat = selectedChat.value
+                    if (!chat || !query) return
+                    const nav = currentNav.value
+                    const topicId = nav.type === 'chat' && nav.topicId && nav.topicId !== 'all' ? nav.topicId : null
+                    const walk = await startWalk({ kind: 'chat', source, query, chatId: chat.id, topicId })
+                    const counting = loadWalkTotal(walk)
+                    await loadWalkPage(walk)
+                    await counting
+                    if (hitWalk.value !== walk || !walk.hits.length) return
+                    await goToWalkHit(0)
+                }
+                const startTagWalk = async (view, index) => {
+                    const walk = await startWalk({
+                        kind: 'tag', source: 'tag', query: view.tag, tab: view.tab,
+                        chatId: view.tab === 'chat' ? selectedChat.value?.id ?? null : null,
+                    }, {
+                        rows: view.results, offset: view.offset, hasMore: view.has_more,
+                        total: view.total, capped: view.total_capped,
+                    })
                     closeTagView()
-                    navigateToMessage(row)
+                    await goToWalkHit(index)
+                    return walk
+                }
+                const startGlobalWalk = async (result) => {
+                    const query = searchQuery.value.trim().replace(/^@/, '')
+                    const rows = globalMessageResults.value
+                    const index = Math.max(0, rows.indexOf(result))
+                    await startWalk({ kind: 'global', source: 'sidebar', query }, {
+                        rows, offset: rows.length, hasMore: globalSearchTotal.value > rows.length,
+                        total: globalSearchTotal.value || null, capped: false,
+                    })
+                    // As a result click always did: the sidebar search makes way for the chat.
+                    if (searchDebounceTimer) clearTimeout(searchDebounceTimer)
+                    searchQuery.value = ''
+                    searchResults.value = []
+                    globalMessageResults.value = []
+                    await goToWalkHit(index)
+                }
+                // Show as List: each source's own list, at the current hit.
+                const showHitWalkList = async () => {
+                    const walk = hitWalk.value
+                    if (!walk) return
+                    if (walk.kind === 'chat') {
+                        walk.listMode = true
+                        if (walk.source === 'header') {
+                            await searchMessages()
+                        } else {
+                            await showOverlayHitList(walk.query)
+                        }
+                        return
+                    }
+                    if (walk.kind === 'tag') {
+                        const tab = walk.tab
+                        endHitWalk()
+                        openTagView(walk.query)
+                        if (tab && tab !== tagView.value?.tab) setTagTab(tab)
+                        return
+                    }
+                    const query = walk.query
+                    endHitWalk()
+                    // On a phone the sidebar hides behind an open chat.
+                    if (windowWidth.value < 768) closeChat()
+                    searchQuery.value = query
+                    onSearchInput()
+                }
+                // Show in Chat from the chat's hit list: the hit the list points at, in context.
+                const showHitWalkInChat = async () => {
+                    const walk = hitWalk.value
+                    if (!walk || walk.kind !== 'chat' || !walk.listMode) return
+                    // The list and the walk page the same hits in the same order.
+                    const index = searchMatchIndex.value
+                    walk.listMode = false
+                    lastSearchedQuery.value = ''
+                    // The pane held the hit list: always load the hit's window.
+                    messages.value = []
+                    hasMore.value = false
+                    await goToWalkHit(Math.max(0, index))
+                }
+                // The × on the bar: a chat search ends with its query; a tag or sidebar
+                // walk just stops (the chat stays where it is).
+                const closeHitWalk = () => {
+                    const walk = hitWalk.value
+                    if (!walk) return
+                    if (walk.source === 'header') { clearHeaderSearch(); return }
+                    if (walk.source === 'overlay') { clearMsgSearch(); return }
+                    endHitWalk()
+                }
+                // Enter in the header search: steps the walk or the list it already
+                // shows (Shift+Enter goes the other way), else starts a search. Filters
+                // (a date range, Deleted only, Edited only) make their list the result.
+                const onHeaderSearchEnter = (event) => {
+                    const query = messageSearchQuery.value.trim()
+                    const dir = event?.shiftKey ? -1 : 1
+                    const walk = hitWalk.value
+                    if (walk && walk.source === 'header' && walk.query === query) {
+                        if (walk.listMode) navigateSearchMatch(dir)
+                        else stepHitWalk(dir)
+                        return
+                    }
+                    if (searchMatchCount.value > 0 && query === lastSearchedQuery.value) {
+                        navigateSearchMatch(dir)
+                        return
+                    }
+                    if (!query || searchDateFrom.value || searchDateTo.value || deletedOnly.value || editedOnly.value) {
+                        endHitWalk()
+                        searchMessages()
+                        return
+                    }
+                    lastSearchedQuery.value = ''
+                    startChatWalk(query, 'header')
+                }
+                const onOverlaySearchEnter = (event) => {
+                    const dir = event?.shiftKey ? -1 : 1
+                    const walk = hitWalk.value
+                    if (walk && walk.source === 'overlay' && !walk.listMode) stepHitWalk(dir)
+                    else navigateSearchMatch(dir)
                 }
 
                 // ---- What-changed feed: deletions and edits the archive kept ----
@@ -7413,6 +7756,35 @@
                     await loadTopics(chat.id)
                 }
                 
+                // The topic's pages on both sides of a message row, by the same date+id
+                // cursors the topic pages with. The older half includes the message
+                // itself (before_id is exclusive).
+                const fetchTopicWindow = async (chatId, topicId, row) => {
+                    const base = `/api/chats/${chatId}/messages?limit=50&topic_id=${topicId}`
+                    const date = encodeURIComponent(row.date)
+                    const page = async (cursor) => {
+                        const res = await fetch(`${base}&${cursor}`, { credentials: 'include' })
+                        if (!res.ok) throw new Error(`topic window ${res.status}`)
+                        return res.json()
+                    }
+                    const [older, newer] = await Promise.all([
+                        page(`before_date=${date}&before_id=${Number(row.id) + 1}`),
+                        page(`after_date=${date}&after_id=${Number(row.id)}`),
+                    ])
+                    return { rows: [...newer, ...older], hasMore: older.length >= 50, hasMoreNewer: newer.length >= 50 }
+                }
+                // The chat's messages around one message (the context endpoint).
+                const fetchContextWindow = async (chatId, msgId) => {
+                    const res = await fetch(`/api/chats/${chatId}/messages/${msgId}/context`, { credentials: 'include' })
+                    if (!res.ok) throw new Error(`context ${res.status}`)
+                    const data = await res.json()
+                    return {
+                        rows: data.messages || [],
+                        hasMore: data.has_more_older !== false,
+                        hasMoreNewer: data.has_more_newer !== false,
+                    }
+                }
+
                 // With opts.targetRow (a message row of this topic, as the context
                 // endpoint returns it) the topic opens on a window around that message
                 // and resolves to 'landed', 'missing' or 'failed' like selectChat.
@@ -7442,27 +7814,14 @@
                     const row = opts.targetRow
                     let jumpOutcome
                     if (row) {
-                        // The topic's pages on both sides of the message, by the same
-                        // date+id cursors the topic pages with. The older half includes
-                        // the message itself (before_id is exclusive).
-                        const base = `/api/chats/${chat.id}/messages?limit=50&topic_id=${topic.id}`
-                        const date = encodeURIComponent(row.date)
-                        const fetchTopicPage = async (cursor) => {
-                            const res = await fetch(`${base}&${cursor}`, { credentials: 'include' })
-                            if (!res.ok) throw new Error(`topic window ${res.status}`)
-                            return res.json()
-                        }
                         loading.value = true
                         try {
-                            const [older, newer] = await Promise.all([
-                                fetchTopicPage(`before_date=${date}&before_id=${Number(row.id) + 1}`),
-                                fetchTopicPage(`after_date=${date}&after_id=${Number(row.id)}`),
-                            ])
+                            const win = await fetchTopicWindow(chat.id, topic.id, row)
                             if (chatVersion !== myVersion) return
                             loading.value = false
-                            messages.value = [...newer, ...older]
-                            hasMore.value = older.length >= 50
-                            hasMoreNewer.value = newer.length >= 50
+                            messages.value = win.rows
+                            hasMore.value = win.hasMore
+                            hasMoreNewer.value = win.hasMoreNewer
                             // Caught up already: the topic refreshes like a normal one.
                             contextMode.value = hasMoreNewer.value
                             void loadChatStats(chat.id)
@@ -7833,6 +8192,8 @@
                 const noteViewPick = () => {
                     jumpTarget.value = null
                     stopHoldingJumpTarget()
+                    // The reader's own pick ends a search walk; the walk's own picks do not.
+                    if (!walkPicking && hitWalk.value) endHitWalk()
                     if (linkPicking) return
                     pendingLink = null
                     if (linkInUrl()) dropLinkFromUrl()
@@ -9164,7 +9525,10 @@
 
                         // Use cursor-based pagination (faster) instead of offset
                         // Skip cursor when searching or date-filtering (use offset instead)
-                        if (messages.value.length > 0 && !messageSearchQuery.value && !hasDateFilter && !deletedOnly.value && !editedOnly.value) {
+                        // The search text filters the list only in list mode: a walk that
+                        // shows each hit in its context pages the chat as it is.
+                        const listQuery = listSearchText()
+                        if (messages.value.length > 0 && !listQuery && !hasDateFilter && !deletedOnly.value && !editedOnly.value) {
                             // Find the oldest message (messages are sorted newest first)
                             const oldestMsg = messages.value.reduce((oldest, msg) => {
                                 const msgDate = new Date(msg.date)
@@ -9180,12 +9544,12 @@
                             }
                         }
 
-                        if (messageSearchQuery.value || hasDateFilter || deletedOnly.value || editedOnly.value) {
+                        if (listQuery || hasDateFilter || deletedOnly.value || editedOnly.value) {
                             // Search + date range + deleted-only + edited-only use offset pagination
                             const offset = page.value * limit
                             url = `/api/chats/${selectedChat.value.id}/messages?limit=${limit}&offset=${offset}`
-                            if (messageSearchQuery.value) {
-                                url += `&search=${encodeURIComponent(messageSearchQuery.value)}`
+                            if (listQuery) {
+                                url += `&search=${encodeURIComponent(listQuery)}`
                             }
                             // "Deleted only": the chat's kept deletions, with or without text.
                             if (deletedOnly.value) url += '&deleted_only=true'
@@ -9237,7 +9601,7 @@
                         }
                         // Update search highlight count after new messages render
                         // linkifyText already creates <mark class="search-highlight"> in v-html
-                        if (messageSearchQuery.value.trim()) {
+                        if (listQuery.trim()) {
                             await nextTick()
                             updateSearchHighlightCount()
                         }
@@ -9353,6 +9717,7 @@
                     searchMatchCount.value = 0
                     searchMatchIndex.value = -1
                     resetSearchHitTotal()
+                    if (hitWalk.value?.source === 'header') endHitWalk()
                     // Invalidate in-flight search responses and reload unfiltered
                     ++chatVersion
                     messages.value = []
@@ -12328,11 +12693,30 @@
                         msgSearchDebounceTimer = setTimeout(() => handleSemanticSearch(), 500)
                         return
                     }
-                    // Text mode: the hits replace the list, a page at a time, and the
-                    // counter steps through every hit of the chat (or of the topic).
+                    // Text mode: each hit in its chat context (the walk), or, after Show
+                    // as List, the hits as the list, a page at a time.
                     msgSearchDebounceTimer = setTimeout(async () => {
                         const q = msgSearchQuery.value.trim()
-                        if (!q) { clearSearchHighlights(); searchMatchCount.value = 0; searchMatchIndex.value = -1; semanticResults.value = []; resetSearchHitTotal(); return }
+                        if (!q) { clearSearchHighlights(); searchMatchCount.value = 0; searchMatchIndex.value = -1; semanticResults.value = []; resetSearchHitTotal(); endHitWalk(); return }
+                        if (!selectedChat.value) return
+                        const walk = hitWalk.value
+                        if (!(walk && walk.source === 'overlay' && walk.listMode)) {
+                            await startChatWalk(q, 'overlay')
+                            return
+                        }
+                        // A new query in list mode: the walk behind the list starts over,
+                        // its hits load when Show in Chat asks for them.
+                        if (walk.query !== q) {
+                            Object.assign(walk, { query: q, hits: [], offset: 0, hasMore: true, total: null, capped: false, index: 0, error: false })
+                        }
+                        await showOverlayHitList(q)
+                    }, 300)
+                }
+
+                // The Ctrl+F hits as the list (Show as List): a page of hits replaces the
+                // chat, and the counter steps through every hit.
+                const showOverlayHitList = async (q) => {
+                    {
                         if (!selectedChat.value) return
                         searchAbortCtrl = new AbortController()
                         const counting = loadSearchHitTotal(overlaySearchParams(q))
@@ -12358,7 +12742,7 @@
                             if (e.name !== 'AbortError') console.error('Search failed:', e)
                         }
                         await counting
-                    }, 300)
+                    }
                 }
 
                 const applySearchHighlights = (container, term) => {
@@ -12411,8 +12795,9 @@
                 let steppingSearch = false
                 // True while a search's hits are the message list (header or Ctrl+F):
                 // the 3-second refresh and the live push keep newest rows out of it.
-                const searchHitsListed = () => !!((messageSearchQuery.value.trim() && lastSearchedQuery.value) ||
-                    (searchBarVisible.value && msgSearchQuery.value.trim() && !semanticSearchMode.value))
+                const searchHitsListed = () => !!((listSearchText().trim() && lastSearchedQuery.value) ||
+                    (searchBarVisible.value && msgSearchQuery.value.trim() && !semanticSearchMode.value &&
+                        !(hitWalk.value && hitWalk.value.kind === 'chat' && !hitWalk.value.listMode)))
                 const resetSearchHitTotal = () => {
                     ++searchCountSeq
                     searchHitTotal.value = null
@@ -12527,6 +12912,7 @@
                     clearTimeout(msgSearchDebounceTimer)
                     if (searchAbortCtrl) searchAbortCtrl.abort()
                     resetSearchHitTotal()
+                    if (hitWalk.value?.source === 'overlay') endHitWalk()
                     searchBarVisible.value = false
                     const hadQuery = !!msgSearchQuery.value
                     msgSearchQuery.value = ''
@@ -13734,6 +14120,7 @@
                     [() => showChangesFeed.value, () => { showChangesFeed.value = false }],
                     // The profile panel and the in-chat search only show with a chat.
                     [() => showProfilePanel.value && selectedChat.value, () => { showProfilePanel.value = false }],
+                    [() => hitWalk.value && selectedChat.value, () => closeHitWalk()],
                     [() => searchBarVisible.value && selectedChat.value, () => clearMsgSearch()],
                     // The "Deleted only" and "Edited only" lists come back to the chat.
                     [() => deletedOnly.value && selectedChat.value, () => closeDeletedOnly()],
@@ -14075,6 +14462,8 @@
                     startSidebarResize,
                     onMobileChatHeaderBack,
                     searchHitLabel, canStepSearchHit,
+                    hitWalk, hitWalkInContext, hitWalkLabel, canStepHitWalk, stepHitWalk, showHitWalkList,
+                    showHitWalkInChat, closeHitWalk, startGlobalWalk, onHeaderSearchEnter, onOverlaySearchEnter,
                     contextMenuEl, contextMenuStyle, onMessageContextMenu, letPressThroughContextMenuBackdrop,
                     moveLongPress, jumpToReply,
                     lightboxImage, lightboxZoom, lightboxZoomLabel, lightboxImageStyle, lightboxCanZoom,

@@ -125,6 +125,11 @@ const jumpTarget = ref(null);
 let stopHoldingJumpTarget = () => {};
 let pendingLink = null;
 let linkPicking = false;
+// A search walk: its bar sits over the chat.
+let walkPicking = false;
+const hitWalk = ref(null);
+const endHitWalk = () => { hitWalk.value = null; };
+const closeHitWalk = () => { hitWalk.value = null; };
 const runAppWatch = () => {
     const watcher = watched[0];
     watcher.cb(watcher.source.value);
@@ -349,6 +354,7 @@ const OPENERS = [
     ['edit history', () => { chat(); versionsMessage.value = { id: 1 }; }],
     ['what changed', () => { showChangesFeed.value = true; }],
     ['profile panel', () => { chat(); showProfilePanel.value = true; }],
+    ['search walk', () => { chat(); hitWalk.value = { query: 'hello' }; }],
     ['chat search', () => { chat(); searchBarVisible.value = true; }],
     ['deleted only', () => { chat(); deletedOnly.value = true; }],
     ['edited only', () => { chat(); editedOnly.value = true; }],
@@ -367,7 +373,7 @@ const reset = () => {
     tagView.value = null; versionsMessage.value = null; showChangesFeed.value = false;
     showProfilePanel.value = false; searchBarVisible.value = false; deletedOnly.value = false;
     editedOnly.value = false; showPinnedOnly.value = false; selectedChat.value = null;
-    searchQuery.value = ''; navStack.value = [{ type: 'chatList', filter: 'all' }];
+    searchQuery.value = ''; hitWalk.value = null; navStack.value = [{ type: 'chatList', filter: 'all' }];
 };
 reset();
 assert.equal(hasAppBack.value, false, 'nothing is open at the root');
