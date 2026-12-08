@@ -487,7 +487,8 @@ async def search_messages_global(
         if allowed_chat_ids is not None and chat_id not in allowed_chat_ids:
             raise HTTPException(status_code=403, detail="Access denied")
         results = await deps.db.get_messages_paginated(chat_id, limit, offset, search=q)
-        total = len(results)
+        # Every hit of the query, not just this page: the same predicate counted.
+        total = await deps.db.count_messages_for_search(chat_id, search=q)
         method = "ilike"
 
     return {
@@ -496,6 +497,48 @@ async def search_messages_global(
         "method": method,
         "has_more": len(results) == limit,
     }
+
+
+@router.get("/api/chats/{chat_id}/messages/search-count")
+async def count_chat_search(
+    chat_id: int,
+    user: UserContext = Depends(require_auth),
+    search: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    topic_id: int | None = None,
+    deleted_only: bool = False,
+    edited_only: bool = False,
+):
+    """The size of the chat's filtered message list, for the viewer's "1 of N".
+
+    Takes the filters ``/api/chats/{chat_id}/messages`` takes (search text, date
+    range, forum topic, deleted-only, edited-only) and counts with the same WHERE
+    clause, so N always describes the rows those pages return. The same access
+    check as the messages route: a viewer counts only inside a chat they can open.
+    """
+    user_chat_ids = get_user_chat_ids(user)
+    if user_chat_ids is not None and chat_id not in user_chat_ids:
+        raise HTTPException(status_code=403, detail="Access denied")
+    if search is not None and len(search) > 500:
+        raise HTTPException(status_code=400, detail="Query too long (max 500 chars)")
+
+    parsed_date_from = _parse_iso_date(date_from, "date_from")
+    parsed_date_to = _parse_iso_date(date_to, "date_to")
+    try:
+        count = await deps.db.count_messages_for_search(
+            chat_id,
+            search=search or None,
+            topic_id=topic_id,
+            deleted_only=deleted_only,
+            edited_only=edited_only,
+            date_from=parsed_date_from,
+            date_to=parsed_date_to,
+        )
+    except Exception as e:
+        logger.error(f"Error counting chat search: {type(e).__name__}")
+        raise HTTPException(status_code=500, detail="Internal server error")
+    return {"count": count}
 
 
 @router.get("/api/fts/status")

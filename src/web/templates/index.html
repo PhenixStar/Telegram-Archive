@@ -2079,14 +2079,14 @@
                                     <!-- Match count + nav arrows (separate elements, not inside input) -->
                                     <template v-if="messageSearchQuery.trim() && lastSearchedQuery">
                                         <span class="text-[10px] sm:text-xs whitespace-nowrap" style="color: var(--tg-muted);">
-                                            {{ searchMatchCount > 0 ? `${searchMatchIndex + 1}/${searchMatchCount}` : '0' }}
+                                            {{ searchMatchCount > 0 ? searchHitLabel : '0' }}
                                         </span>
-                                        <button v-if="searchMatchCount > 0" @click="navigateSearchMatch(1)"
-                                            class="p-1 rounded hover:bg-white/10 shrink-0" style="color: var(--tg-muted);" title="Previous (older)">
+                                        <button v-if="searchMatchCount > 0" @click="navigateSearchMatch(1)" :disabled="!canStepSearchHit(1)"
+                                            class="p-1 rounded hover:bg-white/10 shrink-0 disabled:opacity-40" style="color: var(--tg-muted);" title="Previous (older)">
                                             <i class="fas fa-chevron-up text-[10px]"></i>
                                         </button>
-                                        <button v-if="searchMatchCount > 0" @click="navigateSearchMatch(-1)"
-                                            class="p-1 rounded hover:bg-white/10 shrink-0" style="color: var(--tg-muted);" title="Next (newer)">
+                                        <button v-if="searchMatchCount > 0" @click="navigateSearchMatch(-1)" :disabled="!canStepSearchHit(-1)"
+                                            class="p-1 rounded hover:bg-white/10 shrink-0 disabled:opacity-40" style="color: var(--tg-muted);" title="Next (newer)">
                                             <i class="fas fa-chevron-down text-[10px]"></i>
                                         </button>
                                     </template>
@@ -2468,13 +2468,13 @@
                         <input ref="searchInput" v-model="msgSearchQuery" @input="handleSearchInput" @keydown.enter.prevent="navigateSearchMatch(1)" @keydown.escape.prevent="clearMsgSearch" type="text" :placeholder="semanticSearchMode ? 'Semantic search (find similar meaning)...' : 'Search messages...'" class="flex-1 bg-transparent text-sm outline-none" style="color: var(--tg-text);">
                         <span v-if="semanticSearchLoading" class="text-xs whitespace-nowrap" style="color: var(--tg-accent);"><i class="fas fa-spinner fa-spin"></i></span>
                         <span v-else-if="msgSearchQuery && !semanticSearchMode && searchMatchCount >= 0" class="text-xs whitespace-nowrap" style="color: var(--tg-muted);">
-                            {{ searchMatchCount > 0 ? `${searchMatchIndex + 1} / ${searchMatchCount}` : 'No matches' }}
+                            {{ searchMatchCount > 0 ? searchHitLabel : 'No matches' }}
                         </span>
                         <span v-else-if="msgSearchQuery && semanticSearchMode && semanticResults.length > 0" class="text-xs whitespace-nowrap" style="color: var(--tg-muted);">
                             {{ semanticResults.length }} similar
                         </span>
-                        <button v-if="!semanticSearchMode && searchMatchCount > 0" @click="navigateSearchMatch(-1)" class="p-1 rounded hover:opacity-80" style="color: var(--tg-muted);" title="Previous match"><i class="fas fa-chevron-up text-xs"></i></button>
-                        <button v-if="!semanticSearchMode && searchMatchCount > 0" @click="navigateSearchMatch(1)" class="p-1 rounded hover:opacity-80" style="color: var(--tg-muted);" title="Next match"><i class="fas fa-chevron-down text-xs"></i></button>
+                        <button v-if="!semanticSearchMode && searchMatchCount > 0" @click="navigateSearchMatch(1)" :disabled="!canStepSearchHit(1)" class="p-1 rounded hover:opacity-80 disabled:opacity-40" style="color: var(--tg-muted);" title="Previous match (older)"><i class="fas fa-chevron-up text-xs"></i></button>
+                        <button v-if="!semanticSearchMode && searchMatchCount > 0" @click="navigateSearchMatch(-1)" :disabled="!canStepSearchHit(-1)" class="p-1 rounded hover:opacity-80 disabled:opacity-40" style="color: var(--tg-muted);" title="Next match (newer)"><i class="fas fa-chevron-down text-xs"></i></button>
                         <button @click="clearMsgSearch" class="p-1 rounded hover:opacity-80" style="color: var(--tg-muted);" title="Close search"><i class="fas fa-times text-xs"></i></button>
                     </div>
                     <!-- Semantic search results overlay -->
@@ -7432,6 +7432,7 @@
                     hasMoreNewer.value = false
                     contextMode.value = false
                     messageSearchQuery.value = ''
+                    lastSearchedQuery.value = ''
                     deletedOnly.value = false
                     editedOnly.value = false
                     chatStats.value = null
@@ -8143,7 +8144,7 @@
                         case 'new_message':
                             // Add to messages if we're viewing that chat/topic (deduplicate by ID)
                             if (selectedChat.value?.id === data.chat_id && data.message?.id != null
-                                && !deletedOnly.value && !editedOnly.value && messageBelongsToCurrentTopic(data.message)) {
+                                && !deletedOnly.value && !editedOnly.value && !searchHitsListed() && messageBelongsToCurrentTopic(data.message)) {
                                 if (!messages.value.some(m => m.id === data.message.id)) {
                                     // Decide before the push whether the user is reading the latest.
                                     const shouldStickToBottom = isNearMessageBottom(messagesContainer.value)
@@ -8929,6 +8930,7 @@
                     contextMode.value = false
                     pendingTargetMsgId.value = null
                     messageSearchQuery.value = ''
+                    lastSearchedQuery.value = ''
                     deletedOnly.value = false
                     editedOnly.value = false
                     clearTimeout(_scrollUpTimer); _scrollUpTimer = null; scrollNavState.value = 'hidden'
@@ -9062,7 +9064,7 @@
                 const checkForNewMessages = async () => {
                     // The "Deleted only" and "Edited only" lists are not the live tail: a refresh
                     // would mix newest rows into them.
-                    if (!selectedChat.value || isRefreshing || deletedOnly.value || editedOnly.value) return
+                    if (!selectedChat.value || isRefreshing || deletedOnly.value || editedOnly.value || searchHitsListed()) return
 
                     isRefreshing = true
                     const myVersion = chatVersion
@@ -9296,16 +9298,13 @@
                 }
 
                 // Count and navigate search-highlight marks created by linkifyText
+                // A hit is a message of the searched list; the counter steps by hit.
                 const updateSearchHighlightCount = () => {
-                    const marks = messagesContainer.value?.querySelectorAll('mark.search-highlight') || []
-                    searchMatchCount.value = marks.length
-                    if (searchMatchIndex.value >= marks.length) {
-                        searchMatchIndex.value = marks.length > 0 ? 0 : -1
+                    searchMatchCount.value = sortedMessages.value.length
+                    if (searchMatchIndex.value >= searchMatchCount.value) {
+                        searchMatchIndex.value = searchMatchCount.value > 0 ? 0 : -1
                     }
-                    if (searchMatchIndex.value >= 0 && marks[searchMatchIndex.value]) {
-                        marks.forEach(m => m.classList.remove('current'))
-                        marks[searchMatchIndex.value].classList.add('current')
-                    }
+                    markCurrentSearchHit()
                 }
 
                 const applyDateFilter = () => {
@@ -9330,20 +9329,22 @@
                     searchMatchCount.value = 0
                     searchMatchIndex.value = -1
                     lastSearchedQuery.value = messageSearchQuery.value.trim()
+                    // A reload of the Deleted only / Edited only lists without search text
+                    // is not a search: no total, no hit to land on.
+                    if (!lastSearchedQuery.value) {
+                        resetSearchHitTotal()
+                        await loadMessages()
+                        return
+                    }
+                    // The total of every hit, with the list's own filters, beside its first page.
+                    const counting = loadSearchHitTotal(headerSearchCountParams())
                     await loadMessages()
                     // linkifyText already wraps matches in <mark class="search-highlight">
-                    // Wait for DOM to render, then count and focus first match
                     await Vue.nextTick()
-                    await new Promise(r => setTimeout(r, 150))
-                    const marks = messagesContainer.value?.querySelectorAll('mark.search-highlight') || []
-                    searchMatchCount.value = marks.length
-                    searchMatchIndex.value = marks.length > 0 ? 0 : -1
-                    if (marks.length > 0) {
-                        marks[0].classList.add('current')
-                        const bubble = marks[0].closest('.message-bubble') || marks[0].closest('[data-msg-id]')
-                        if (bubble) bubble.scrollIntoView({ block: 'center', behavior: 'smooth' })
-                        else marks[0].scrollIntoView({ block: 'center', behavior: 'smooth' })
-                    }
+                    searchMatchCount.value = sortedMessages.value.length
+                    searchMatchIndex.value = searchMatchCount.value > 0 ? 0 : -1
+                    if (searchMatchIndex.value === 0) focusSearchHit()
+                    await counting
                 }
 
                 const clearHeaderSearch = () => {
@@ -9351,6 +9352,7 @@
                     lastSearchedQuery.value = ''
                     searchMatchCount.value = 0
                     searchMatchIndex.value = -1
+                    resetSearchHitTotal()
                     // Invalidate in-flight search responses and reload unfiltered
                     ++chatVersion
                     messages.value = []
@@ -12326,33 +12328,36 @@
                         msgSearchDebounceTimer = setTimeout(() => handleSemanticSearch(), 500)
                         return
                     }
-                    // Text mode: existing behavior
+                    // Text mode: the hits replace the list, a page at a time, and the
+                    // counter steps through every hit of the chat (or of the topic).
                     msgSearchDebounceTimer = setTimeout(async () => {
                         const q = msgSearchQuery.value.trim()
-                        if (!q) { clearSearchHighlights(); searchMatchCount.value = 0; searchMatchIndex.value = -1; semanticResults.value = []; return }
+                        if (!q) { clearSearchHighlights(); searchMatchCount.value = 0; searchMatchIndex.value = -1; semanticResults.value = []; resetSearchHitTotal(); return }
                         if (!selectedChat.value) return
                         searchAbortCtrl = new AbortController()
+                        const counting = loadSearchHitTotal(overlaySearchParams(q))
                         try {
                             const resp = await fetch(
-                                `/api/chats/${selectedChat.value.id}/messages?search=${encodeURIComponent(q)}&limit=200`,
+                                `/api/chats/${selectedChat.value.id}/messages?${overlaySearchParams(q)}&limit=${OVERLAY_SEARCH_PAGE}`,
                                 { credentials: 'include', signal: searchAbortCtrl.signal }
                             )
                             if (!resp.ok) return
                             const data = await resp.json()
                             messages.value = data
-                            Vue.nextTick(() => {
-                                applySearchHighlights(messagesContainer.value, q)
-                                const marks = messagesContainer.value?.querySelectorAll('mark') || []
-                                searchMatchCount.value = marks.length
-                                searchMatchIndex.value = marks.length > 0 ? 0 : -1
-                                if (marks.length > 0) {
-                                    marks[0].classList.add('current')
-                                    marks[0].scrollIntoView({ block: 'center', behavior: 'smooth' })
-                                }
-                            })
+                            // The hits are the list now: the chat's own older and newer
+                            // pages must not page non-hits into it.
+                            hasMore.value = false
+                            hasMoreNewer.value = false
+                            overlayHasMore.value = data.length >= OVERLAY_SEARCH_PAGE
+                            await Vue.nextTick()
+                            applySearchHighlights(messagesContainer.value, q)
+                            searchMatchCount.value = sortedMessages.value.length
+                            searchMatchIndex.value = searchMatchCount.value > 0 ? 0 : -1
+                            if (searchMatchIndex.value === 0) focusSearchHit()
                         } catch (e) {
                             if (e.name !== 'AbortError') console.error('Search failed:', e)
                         }
+                        await counting
                     }, 300)
                 }
 
@@ -12392,25 +12397,136 @@
                     })
                 }
 
-                const navigateSearchMatch = (dir) => {
-                    const selector = messageSearchQuery.value.trim() ? 'mark.search-highlight' : 'mark'
+                // ---- Search hits: a total for every search, and steps through every hit ----
+                // Both in-chat searches (the header's, with its filters, and Ctrl+F's) show
+                // their hits as the list, newest first: hit 1 is the newest. The total
+                // comes from /messages/search-count with the list's own filters, so it
+                // counts the rows the pages return; stepping past the loaded hits loads
+                // the next page. When the count fails, or newer hits arrive after it, the
+                // loaded hits set the total.
+                const OVERLAY_SEARCH_PAGE = 200
+                const searchHitTotal = ref(null)
+                const overlayHasMore = ref(false)
+                let searchCountSeq = 0
+                let steppingSearch = false
+                // True while a search's hits are the message list (header or Ctrl+F):
+                // the 3-second refresh and the live push keep newest rows out of it.
+                const searchHitsListed = () => !!((messageSearchQuery.value.trim() && lastSearchedQuery.value) ||
+                    (searchBarVisible.value && msgSearchQuery.value.trim() && !semanticSearchMode.value))
+                const resetSearchHitTotal = () => {
+                    ++searchCountSeq
+                    searchHitTotal.value = null
+                    overlayHasMore.value = false
+                }
+                const activeTopicParam = () => {
+                    const nav = currentNav.value
+                    return nav.type === 'chat' && nav.topicId && nav.topicId !== 'all' ? String(nav.topicId) : null
+                }
+                // The header search's filters, exactly as loadMessages sends them.
+                const headerSearchCountParams = () => {
+                    const params = new URLSearchParams()
+                    if (messageSearchQuery.value) params.set('search', messageSearchQuery.value)
+                    if (deletedOnly.value) params.set('deleted_only', 'true')
+                    if (editedOnly.value) params.set('edited_only', 'true')
+                    if (searchDateFrom.value) params.set('date_from', searchDateFrom.value + 'T00:00:00')
+                    if (searchDateTo.value) params.set('date_to', searchDateTo.value + 'T23:59:59')
+                    const topic = activeTopicParam()
+                    if (topic) params.set('topic_id', topic)
+                    return params.toString()
+                }
+                const overlaySearchParams = (q) => {
+                    const params = new URLSearchParams({ search: q })
+                    const topic = activeTopicParam()
+                    if (topic) params.set('topic_id', topic)
+                    return params.toString()
+                }
+                const loadSearchHitTotal = async (params) => {
+                    const seq = ++searchCountSeq
+                    searchHitTotal.value = null
+                    const chat = selectedChat.value
+                    if (!chat) return
+                    try {
+                        const res = await fetch(`/api/chats/${chat.id}/messages/search-count?${params}`, { credentials: 'include' })
+                        if (!res.ok) return
+                        const data = await res.json()
+                        if (seq === searchCountSeq && selectedChat.value === chat) searchHitTotal.value = Number(data.count)
+                    } catch (e) {
+                        console.warn('Search count failed:', e)
+                    }
+                }
+                const searchHitsHaveMore = () => (messageSearchQuery.value.trim() ? hasMore.value : overlayHasMore.value)
+                const loadMoreOverlayHits = async () => {
+                    const q = msgSearchQuery.value.trim()
+                    const chat = selectedChat.value
+                    if (!q || !chat || !overlayHasMore.value) return
+                    const res = await fetch(
+                        `/api/chats/${chat.id}/messages?${overlaySearchParams(q)}&limit=${OVERLAY_SEARCH_PAGE}&offset=${messages.value.length}`,
+                        { credentials: 'include' }
+                    )
+                    if (!res.ok || selectedChat.value !== chat || msgSearchQuery.value.trim() !== q) return
+                    const page = await res.json()
+                    overlayHasMore.value = page.length >= OVERLAY_SEARCH_PAGE
+                    const byId = new Map(messages.value.map(m => [m.id, m]))
+                    for (const m of page) byId.set(m.id, m)
+                    messages.value = Array.from(byId.values())
+                    await nextTick()
+                    applySearchHighlights(messagesContainer.value, q)
+                }
+                const loadMoreSearchHits = () => (messageSearchQuery.value.trim() ? loadMessages() : loadMoreOverlayHits())
+                // "3 of 704": the server's total, never less than the hits on the page;
+                // without a total, the loaded hits and a "+" while more pages remain.
+                const searchHitLabel = computed(() => {
+                    const loaded = searchMatchCount.value
+                    const index = Math.max(0, searchMatchIndex.value) + 1
+                    if (searchHitTotal.value !== null) return `${index} of ${Math.max(searchHitTotal.value, loaded)}`
+                    return `${index} of ${loaded}${searchHitsHaveMore() ? '+' : ''}`
+                })
+                // dir +1 is the older hit (up), -1 the newer one (down).
+                const canStepSearchHit = (dir) => {
+                    const next = searchMatchIndex.value + dir
+                    if (next < 0) return false
+                    return next < searchMatchCount.value || searchHitsHaveMore()
+                }
+                // The current hit's marks take the "current" colour; the others lose it.
+                const markCurrentSearchHit = () => {
                     const container = messagesContainer.value
-                    if (!container) { console.warn('[nav] no container'); return }
-                    const marks = Array.from(container.querySelectorAll(selector))
-                    if (marks.length === 0) return
-                    marks.forEach(m => m.classList.remove('current'))
-                    searchMatchIndex.value = (searchMatchIndex.value + dir + marks.length) % marks.length
-                    const mark = marks[searchMatchIndex.value]
-                    mark.classList.add('current')
-                    // Scroll the message bubble into view
-                    const bubble = mark.closest('.message-bubble') || mark.closest('[data-msg-id]')
-                    const target = bubble || mark
-                    target.scrollIntoView({ block: 'center', behavior: 'smooth' })
+                    const msg = sortedMessages.value[searchMatchIndex.value]
+                    if (!container) return
+                    container.querySelectorAll('mark.current').forEach(m => m.classList.remove('current'))
+                    if (!msg) return
+                    container.querySelectorAll(`[data-msg-id="${msg.id}"] mark`).forEach(m => m.classList.add('current'))
+                }
+                const focusSearchHit = () => {
+                    const msg = sortedMessages.value[searchMatchIndex.value]
+                    if (!msg) return
+                    markCurrentSearchHit()
+                    scrollToMessage(msg.id)
+                }
+                const navigateSearchMatch = async (dir) => {
+                    if (steppingSearch || !canStepSearchHit(dir)) return
+                    steppingSearch = true
+                    try {
+                        const next = searchMatchIndex.value + dir
+                        if (next >= sortedMessages.value.length) {
+                            await loadMoreSearchHits()
+                            await nextTick()
+                            searchMatchCount.value = sortedMessages.value.length
+                            if (next >= searchMatchCount.value) return
+                        }
+                        searchMatchIndex.value = next
+                        focusSearchHit()
+                    } catch (e) {
+                        console.error('Could not load the next search hits', e)
+                        showToast('Could not load more results', 'error')
+                    } finally {
+                        steppingSearch = false
+                    }
                 }
 
                 const clearMsgSearch = () => {
                     clearTimeout(msgSearchDebounceTimer)
                     if (searchAbortCtrl) searchAbortCtrl.abort()
+                    resetSearchHitTotal()
                     searchBarVisible.value = false
                     const hadQuery = !!msgSearchQuery.value
                     msgSearchQuery.value = ''
@@ -13958,6 +14074,7 @@
                     sidebarResizing,
                     startSidebarResize,
                     onMobileChatHeaderBack,
+                    searchHitLabel, canStepSearchHit,
                     contextMenuEl, contextMenuStyle, onMessageContextMenu, letPressThroughContextMenuBackdrop,
                     moveLongPress, jumpToReply,
                     lightboxImage, lightboxZoom, lightboxZoomLabel, lightboxImageStyle, lightboxCanZoom,

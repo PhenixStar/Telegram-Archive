@@ -1113,6 +1113,87 @@ class MessageMixin:
 
             await session.commit()
 
+    def _chat_search_filters(
+        self,
+        stmt,
+        *,
+        search: str | None,
+        topic_id: int | None,
+        deleted_only: bool,
+        edited_only: bool,
+        date_from: datetime | None,
+        date_to: datetime | None,
+    ):
+        """Apply the chat message list's filters (search, topic, kept deletions,
+        edits, date range) to ``stmt``.
+
+        One builder for the messages page and its count, so the viewer's
+        "1 of N" can never describe a different result set than the rows.
+        """
+        # v6.2.0: Filter by forum topic.
+        # General topic (topic_id=1) must include pre-forum messages that have
+        # NULL reply_to_top_id as well as messages with an explicit value of 1.
+        # coalesce(reply_to_top_id, 1) == topic_id keeps non-General topics
+        # strict (NULL coalesces to 1, which only matches topic_id=1).
+        if topic_id is not None:
+            stmt = stmt.where(func.coalesce(Message.reply_to_top_id, 1) == topic_id)
+
+        # The viewer's "Deleted only" list: the kept deletions of this chat.
+        if deleted_only:
+            stmt = stmt.where(Message.is_deleted == 1)
+
+        # The viewer's "Edited only" list: what the bubble marks as edited.
+        if edited_only:
+            stmt = stmt.where(self._edited_predicate())
+
+        if search:
+            digits_only = re.sub(r"[^\d]", "", search)
+            is_numeric = (
+                bool(digits_only) and len(digits_only) >= 3 and bool(re.match(r"^[\d,.\s]+$", search.strip()))
+            )
+            if is_numeric:
+                normalized = func.replace(func.replace(func.replace(Message.text, ",", ""), ".", ""), " ", "")
+                stmt = stmt.where(normalized.contains(digits_only))
+            else:
+                escaped = search.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
+                stmt = stmt.where(Message.text.ilike(f"%{escaped}%", escape="\\"))
+
+        # Date range filtering (applies on top of any pagination mode)
+        if date_from is not None:
+            stmt = stmt.where(Message.date >= date_from)
+        if date_to is not None:
+            stmt = stmt.where(Message.date <= date_to)
+        return stmt
+
+    async def count_messages_for_search(
+        self,
+        chat_id: int,
+        *,
+        search: str | None = None,
+        topic_id: int | None = None,
+        deleted_only: bool = False,
+        edited_only: bool = False,
+        date_from: datetime | None = None,
+        date_to: datetime | None = None,
+    ) -> int:
+        """Count the messages ``get_messages_paginated`` returns for these filters.
+
+        The same WHERE clause (``_chat_search_filters``) over distinct messages of
+        the chat, so the viewer's "1 of N" counts exactly the rows it pages.
+        """
+        async with self.db_manager.async_session_factory() as session:
+            stmt = select(func.count(func.distinct(Message.id))).where(Message.chat_id == chat_id)
+            stmt = self._chat_search_filters(
+                stmt,
+                search=search,
+                topic_id=topic_id,
+                deleted_only=deleted_only,
+                edited_only=edited_only,
+                date_from=date_from,
+                date_to=date_to,
+            )
+            return int((await session.execute(stmt)).scalar_one())
+
     async def get_messages_paginated(
         self,
         chat_id: int,
@@ -1187,37 +1268,15 @@ class MessageMixin:
                 .where(Message.chat_id == chat_id)
             )
 
-            # v6.2.0: Filter by forum topic.
-            # General topic (topic_id=1) must include pre-forum messages that have
-            # NULL reply_to_top_id as well as messages with an explicit value of 1.
-            # coalesce(reply_to_top_id, 1) == topic_id keeps non-General topics
-            # strict (NULL coalesces to 1, which only matches topic_id=1).
-            if topic_id is not None:
-                stmt = stmt.where(func.coalesce(Message.reply_to_top_id, 1) == topic_id)
-
-            # The viewer's "Deleted only" list: the kept deletions of this chat.
-            if deleted_only:
-                stmt = stmt.where(Message.is_deleted == 1)
-
-            # The viewer's "Edited only" list: what the bubble marks as edited.
-            if edited_only:
-                stmt = stmt.where(self._edited_predicate())
-
-            if search:
-                digits_only = re.sub(r'[^\d]', '', search)
-                is_numeric = bool(digits_only) and len(digits_only) >= 3 and bool(re.match(r'^[\d,.\s]+$', search.strip()))
-                if is_numeric:
-                    normalized = func.replace(func.replace(func.replace(Message.text, ',', ''), '.', ''), ' ', '')
-                    stmt = stmt.where(normalized.contains(digits_only))
-                else:
-                    escaped = search.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
-                    stmt = stmt.where(Message.text.ilike(f"%{escaped}%", escape="\\"))
-
-            # Date range filtering (applies on top of any pagination mode)
-            if date_from is not None:
-                stmt = stmt.where(Message.date >= date_from)
-            if date_to is not None:
-                stmt = stmt.where(Message.date <= date_to)
+            stmt = self._chat_search_filters(
+                stmt,
+                search=search,
+                topic_id=topic_id,
+                deleted_only=deleted_only,
+                edited_only=edited_only,
+                date_from=date_from,
+                date_to=date_to,
+            )
 
             # Cursor-based pagination (preferred - O(1) performance)
             if before_date is not None:

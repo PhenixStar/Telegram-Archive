@@ -168,7 +168,14 @@ class SearchMixin:
 
         async with self.db_manager.async_session_factory() as session:
             where_clause, params = self._build_fts_where(sanitized, chat_id, allowed_chat_ids)
-            sql = f"SELECT count(*) FROM messages_fts fts WHERE {where_clause}"
+            # The same join as search_messages_fts: an index row whose message is
+            # gone is not a hit there, so it is not counted here either.
+            sql = f"""
+                SELECT count(*)
+                FROM messages_fts fts
+                JOIN messages m ON m.id = fts.msg_id AND m.chat_id = fts.chat_id
+                WHERE {where_clause}
+            """
 
             try:
                 result = await session.execute(text(sql), params)
