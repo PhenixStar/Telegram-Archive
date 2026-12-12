@@ -22,11 +22,11 @@ PLACEHOLDER = re.compile(r"\{[^{}]+\}")
 # string falls back to English until a reviewed translation is added; whoever adds one
 # updates the matching hash here in the same change.
 REVIEWED_SHA256 = {
-    "es": "d189caf3d82f1ed0ed5a5f4fc44fc0925860fa50fcb71ea836684b9f65ddb588",
-    "zh-hans": "c77677b41748ca2e03db905e63409ae1072bd4c0c882691101937f2f5db5a070",
-    "zh-hant": "062adfd0d23041788e82450f9c0b16f286c5f219f498eb2269aa179e854eefa9",
+    "es": "5fe5486116bdd958b2f47d4b524aafeb204b5a5d10055340ad82f18e957fde63",
+    "zh-hans": "efc03da46b4032483788b41748167a3ec154cf10329ade544d3d1032cebf3053",
+    "zh-hant": "5b73980ce14ff35bbfebc856bef62b0966c3c56440f9b5443f4ced90117bce70",
 }
-UPSTREAM_KEY_COUNT = 610
+UPSTREAM_KEY_COUNT = 814
 
 
 def _load(code: str) -> dict:

@@ -1397,6 +1397,12 @@
 
 <body class="text-white h-screen h-full-vh overflow-hidden login-bg-animated" style="background-image: linear-gradient(135deg, var(--login-gradient-from), var(--login-gradient-via), var(--login-gradient-to))">
     <div id="app" v-cloak class="w-full h-full h-full-vh">
+        <!-- The name of every spoiler in a message. The spans come from v-html
+             and point here with aria-labelledby, so a language change renames
+             them without redrawing the message and hiding a revealed spoiler.
+             `hidden` keeps it out of the reading order; aria-labelledby still
+             reads the name from a hidden element. -->
+        <span id="spoiler-reveal-label" hidden>{{ t('Spoiler, activate to reveal') }}</span>
         <!-- Only the first session check: a sign-in attempt keeps the form mounted. -->
         <div v-if="checkingSession" role="status"
             class="w-full h-full flex items-center justify-center text-sm"
@@ -2587,7 +2593,7 @@
                                     @click.stop="openDeletedMessage(msg)">
                                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>
                                     <span class="deleted-pill-what">{{ deletedKindLabel(msg) }}</span>
-                                    <span class="sr-only">, sent {{ formatTime(msg.date) }}</span>
+                                    <span class="sr-only">{{ t(', sent {time}', { time: formatTime(msg.date) }) }}</span>
                                     <template v-if="deletedStamp(msg)">
                                         <span aria-hidden="true">·</span>
                                         <span class="sr-only">{{ t('deletion noticed') }}</span>
@@ -7104,7 +7110,7 @@
                             }
                             if (res.status === 503) {
                                 const data = await res.json().catch(() => ({}))
-                                chatsError.value = data.detail || 'Database is busy. Please wait and refresh.'
+                                chatsError.value = data.detail || t('Database is busy. Please wait and refresh.')
                                 return
                             }
                             throw new Error('Failed to fetch chats')
@@ -7128,7 +7134,7 @@
                         if (e.message.includes('401') || e.message.includes('Unauthorized')) {
                             isAuthenticated.value = false
                         } else {
-                            chatsError.value = 'Failed to load chats. Please try again.'
+                            chatsError.value = t('Failed to load chats. Please try again.')
                         }
                     } finally {
                         loadingChats.value = false
@@ -7765,7 +7771,7 @@
                 // With a chat the feed opens narrowed to it; the sidebar button
                 // passes its click event (no chat) and shows every chat.
                 const openChangesFeed = (chat = null) => {
-                    changesChat.value = chat && chat.id != null ? { chat_id: chat.id, title: getChatName(chat) || 'Unnamed chat' } : null
+                    changesChat.value = chat && chat.id != null ? { chat_id: chat.id, title: getChatName(chat) || t('Unnamed chat') } : null
                     changesFeed.value = []
                     changesNextBefore.value = null
                     showChangesFeed.value = true
@@ -9071,8 +9077,8 @@
                     // Skip if push is enabled (service worker handles it)
                     if (pushEnabled.value && pushSubscribed.value) return
                     
-                    const chatName = chats.value.find(c => c.id === data.chat_id)?.title || 'New Message'
-                    const body = data.message?.text?.substring(0, 100) || 'New message received'
+                    const chatName = chats.value.find(c => c.id === data.chat_id)?.title || t('New Message')
+                    const body = data.message?.text?.substring(0, 100) || t('New message received')
                     
                     new Notification(chatName, {
                         body: body,
@@ -9292,11 +9298,11 @@
 
                         if (!res.ok) {
                             if (res.status === 401) {
-                                loginError.value = loginMode.value === 'token' ? 'Invalid or expired token' : 'Invalid username or password'
+                                loginError.value = t(loginMode.value === 'token' ? 'Invalid or expired token' : 'Invalid username or password')
                                 return
                             }
                             if (res.status === 429) {
-                                loginError.value = 'Too many attempts. Try again later.'
+                                loginError.value = t('Too many attempts. Try again later.')
                                 return
                             }
                             throw new Error('Login failed')
@@ -9324,11 +9330,11 @@
                             initWebSocket()
                             if (linkOpening) await linkOpening
                         } else {
-                            loginError.value = 'Login failed'
+                            loginError.value = t('Login failed')
                         }
                     } catch (e) {
                         console.error('Login error', e)
-                        loginError.value = 'Unexpected error, please try again'
+                        loginError.value = t('Unexpected error, please try again')
                     } finally {
                         loadingAuth.value = false
                     }
@@ -10593,7 +10599,7 @@
                                 data.months != null ? `${data.months} month${data.months === 1 ? '' : 's'}` : '',
                             ].filter(Boolean).join(' · ')
                         case 'giveaway_results':
-                            return data.winners_count != null ? `${data.winners_count} winner${data.winners_count === 1 ? '' : 's'}` : ''
+                            return data.winners_count != null ? plural(data.winners_count, '{count} winner', '{count} winners') : ''
                         case 'game':
                             return [data.title, data.description].filter(Boolean).join(' — ')
                         default:
@@ -11228,7 +11234,7 @@
                             }
                             if (res.status === 503) {
                                 if (messageVersionsRequestSeq.value[key] !== requestSeq) return
-                                setMessageVersionsRecord(messageVersionsErrors, key, 'Database temporarily unavailable')
+                                setMessageVersionsRecord(messageVersionsErrors, key, t('Database temporarily unavailable'))
                                 return
                             }
                             throw new Error('Failed to load message versions')
@@ -11239,7 +11245,7 @@
                     } catch (e) {
                         if (messageVersionsRequestSeq.value[key] !== requestSeq) return
                         console.error('Failed to load message versions:', e)
-                        setMessageVersionsRecord(messageVersionsErrors, key, 'Failed to load message versions')
+                        setMessageVersionsRecord(messageVersionsErrors, key, t('Failed to load message versions'))
                     } finally {
                         if (messageVersionsRequestSeq.value[key] === requestSeq) {
                             setMessageVersionsRecord(messageVersionsLoading, key, false)
@@ -11302,7 +11308,7 @@
                     const when = editedWhen(msg)
                     const head = when ? `Edited ${when}` : t('Edited')
                     const kept = editedCount(msg)
-                    if (kept > 0) return `${head}, ${kept} earlier ${kept === 1 ? 'version' : 'versions'} kept`
+                    if (kept > 0) return `${head}, ${plural(kept, '{count} earlier version', '{count} earlier versions')} kept`
                     return `${head}. The archive did not see the earlier text`
                 }
                 // "Edited · 08:57" at the head of a bubble in the "Edited only" list.
@@ -11343,7 +11349,7 @@
                 const removedReactionCount = (msg) => removedReactions(msg).reduce((sum, r) => sum + (Number(r.count) || 1), 0)
                 const removedReactionsLabel = (msg) => {
                     const count = removedReactionCount(msg)
-                    return count === 1 ? '1 reaction taken back' : `${formatCount(count)} reactions taken back`
+                    return plural(count, '{count} reaction taken back', '{count} reactions taken back')
                 }
                 const removedReactionsKey = (msg) => `${msg.chat_id ?? selectedChat.value?.id}:${msg.id}`
                 const isRemovedReactionsOpen = (msg) => !!openRemovedReactions.value[removedReactionsKey(msg)]
@@ -11364,19 +11370,21 @@
                 // and an emoji that came back adds ", back 11:12".
                 const removedReactionText = (msg, removed) => {
                     const before = removedReactionBefore(removed)
-                    const count = formatCount(Number(removed.count) || 1) + (before ? ` of ${formatCount(before)}` : '')
+                    const count = before
+                        ? t('{current} of {total}', { current: formatCount(Number(removed.count) || 1), total: formatCount(before) })
+                        : formatCount(Number(removed.count) || 1)
                     const stamp = noticedStamp(msg.date, removed.removed_at)
                     const back = removed.back_at ? noticedStamp(removed.removed_at || msg.date, removed.back_at) : ''
-                    const when = [stamp, back ? `back ${back}` : ''].filter(Boolean).join(', ')
+                    const when = [stamp, back ? t('back {time}', { time: back }) : ''].filter(Boolean).join(', ')
                     return when ? `${count} · ${when}` : count
                 }
                 // Its tooltip and spoken name.
                 const removedReactionTitle = (removed) => {
                     const before = removedReactionBefore(removed)
-                    const amount = formatCount(Number(removed.count) || 1) + (before ? ` of ${formatCount(before)}` : '')
+                    const amount = before ? t('{current} of {total}', { current: formatCount(Number(removed.count) || 1), total: formatCount(before) }) : formatCount(Number(removed.count) || 1)
                     const noticed = removed.removed_at ? ' ' + t('The archive noticed on {time}.', { time: fullStamp(removed.removed_at) }) : ''
-                    const back = removed.back_at ? ` It came back on ${fullStamp(removed.back_at)}.` : ''
-                    return `${formatReactionEmoji(removed.emoji)} ${amount}, taken back.${noticed}${back}`
+                    const back = removed.back_at ? ' ' + t('It came back on {time}.', { time: fullStamp(removed.back_at) }) : ''
+                    return `${t('{emoji} {amount}, taken back.', { emoji: formatReactionEmoji(removed.emoji), amount })}${noticed}${back}`
                 }
 
                 // ---- Polls and link previews as the archive last saw them ----
@@ -11611,19 +11619,25 @@
                     if (value === 'voice' || value === 'audio') return 'audio'
                     return 'file'
                 }
+                // "Earlier photo", "Current file": one key per prefix and kind, so
+                // each language words the pair its own way.
+                const VERSION_MEDIA_WORDS = {
+                    Earlier: { photo: 'Earlier photo', video: 'Earlier video', audio: 'Earlier audio', file: 'Earlier file' },
+                    Current: { photo: 'Current photo', video: 'Current video', audio: 'Current audio', file: 'Current file' },
+                }
                 const versionMediaItems = (list, keyBase, prefix, urlOf) => {
                     if (!Array.isArray(list)) return []
                     return list.filter(Boolean).map((media, index) => {
                         const kind = versionMediaKind(media.type)
                         const url = urlOf(media) || ''
                         const name = kind === 'file' && media.file_name ? ` · ${media.file_name}` : ''
-                        const missing = url ? '' : ' · not downloaded'
+                        const missing = url ? '' : ` · ${t('not downloaded')}`
                         return {
                             key: `${keyBase}:m${index}`,
                             url,
                             downloadUrl: url ? url + (url.includes('?') ? '&' : '?') + 'download=1' : '',
                             isPhoto: !!url && kind === 'photo',
-                            label: `${prefix} ${kind}${name}${missing}`,
+                            label: `${t(VERSION_MEDIA_WORDS[prefix]?.[kind] || `${prefix} ${kind}`)}${name}${missing}`,
                         }
                     })
                 }
@@ -11642,8 +11656,8 @@
                     const entries = [...kept].reverse().map((entry, index) => ({
                         key: `${entry.date || ''}:${index}`,
                         date: entry.date || null,
-                        what: entry.media_only ? 'Earlier media'
-                            : shape.truncated ? 'Earlier version'
+                        what: entry.media_only ? t('Earlier media')
+                            : shape.truncated ? t('Earlier version')
                             : index === 0 ? firstLabel
                                 : shape.lowerBound ? t('Edit') : `Edit ${index}`,
                         text: entry.text || '',
@@ -11659,7 +11673,7 @@
                     entries.push({
                         key: 'current',
                         date: shownEditDate(msg) || msg.edit_date || null,
-                        what: shape.truncated || shape.lowerBound || !kept.length ? 'Current' : `Edit ${kept.length}, current`,
+                        what: shape.truncated || shape.lowerBound || !kept.length ? t('Current') : t('Edit {count}, current', { count: kept.length }),
                         text: current.text,
                         entities: current.entities,
                         current: true,
@@ -11699,10 +11713,10 @@
                     const loaded = getMessageVersions(msg)
                     const shape = versionHistoryShape(msg, loaded)
                     if (loaded.length && shape.lowerBound && !shape.truncated) {
-                        return `${sent} · at least ${shape.edits} ${shape.edits === 1 ? 'edit' : 'edits'}`
+                        return `${sent} · ${plural(shape.edits, 'at least {count} edit', 'at least {count} edits')}`
                     }
                     const kept = loaded.length || editedCount(msg)
-                    return kept ? `${sent} · ${kept} earlier ${kept === 1 ? 'version' : 'versions'}` : sent
+                    return kept ? `${sent} · ${plural(kept, '{count} earlier version', '{count} earlier versions')}` : sent
                 })
 
                 // Another chat: the history and the peek belong to a message of the chat that was left.
@@ -11742,7 +11756,7 @@
                     const when = versionWhen(msg, before.date)
                     const what = kept.length === 1 && kept.length < VERSIONS_LIMIT ? 'sent' : 'edited'
                     return {
-                        label: when ? `Before the last edit · ${what} ${when}` : 'Before the last edit',
+                        label: when ? `${t('Before the last edit')} · ${t(what === 'sent' ? 'sent {time}' : 'edited {time}', { time: when })}` : t('Before the last edit'),
                         text: beforeText,
                         parts: parts && beforeText ? parts.filter(part => part.kind !== 'ins') : null,
                     }
@@ -12334,7 +12348,7 @@
                 const stickerLabel = (msg) => {
                     const kind = stickerKind(msg)
                     if (kind === 'webm') return t('Video sticker')
-                    if (kind === 'tgs') return 'Animated sticker'
+                    if (kind === 'tgs') return t('Animated sticker')
                     return t('Sticker')
                 }
 
@@ -13402,7 +13416,7 @@
                         case 'code': return `<code class="tg-code">${inner}</code>`
                         case 'pre': return `<pre class="tg-pre"><code>${inner}</code></pre>`
                         case 'blockquote': return `<blockquote class="tg-blockquote">${inner}</blockquote>`
-                        case 'spoiler': return `<span class="tg-spoiler" role="button" tabindex="0" aria-label="Spoiler, activate to reveal">${inner}</span>`
+                        case 'spoiler': return `<span class="tg-spoiler" role="button" tabindex="0" aria-labelledby="spoiler-reveal-label">${inner}</span>`
                         case 'text_url': {
                             // node.url is entity-supplied, independent of the visible label text.
                             // Only http(s) survives as a live href — no javascript:, data:, or a
@@ -14174,13 +14188,13 @@
                         }
                         if (!res.ok) {
                             const err = await res.json()
-                            adminError.value = err.detail || 'Failed to save'
+                            adminError.value = err.detail || t('Failed to save')
                             return
                         }
                         adminViewerForm.value = { username: '', password: '', allowed_chat_ids: [], is_active: true, no_download: false }
                         adminEditingId.value = null
                         await loadAdminViewers()
-                    } catch (e) { adminError.value = 'Network error' }
+                    } catch (e) { adminError.value = t('Network error') }
                 }
 
                 const editViewer = (viewer) => {
@@ -14201,7 +14215,7 @@
                             method: 'DELETE', credentials: 'include'
                         })
                         await loadAdminViewers()
-                    } catch (e) { adminError.value = 'Failed to delete' }
+                    } catch (e) { adminError.value = t('Failed to delete') }
                 }
 
                 const cancelEdit = () => {
@@ -14224,7 +14238,7 @@
                     adminNewToken.value = ''
                     const chatIds = adminTokenForm.value.allowed_chat_ids
                     if (!chatIds || chatIds.length === 0) {
-                        adminTokenError.value = 'Select at least one chat'
+                        adminTokenError.value = t('Select at least one chat')
                         return
                     }
                     // Convert local datetime to UTC ISO for consistent expiry handling
@@ -14246,7 +14260,7 @@
                         })
                         if (!res.ok) {
                             const err = await res.json()
-                            adminTokenError.value = err.detail || 'Failed to create token'
+                            adminTokenError.value = err.detail || t('Failed to create token')
                             return
                         }
                         const data = await res.json()
@@ -14256,7 +14270,7 @@
                         // Auto-copy shareable link to clipboard
                         const shareUrl = withAccount(`${window.location.origin}/?token=${data.token}`)
                         copyToClipboard(shareUrl, t('Shareable link copied to clipboard'))
-                    } catch (e) { adminTokenError.value = 'Network error' }
+                    } catch (e) { adminTokenError.value = t('Network error') }
                 }
 
                 const editingTokenId = ref(null)
@@ -14325,8 +14339,8 @@
                 const adminSessionsMessage = ref('')
                 const endAllSessions = async (keepCurrent) => {
                     const question = keepCurrent
-                        ? 'End every other session? Everyone else, including your other browsers, has to log in again.'
-                        : 'End every session, including this one? Everyone, you included, has to log in again.'
+                        ? t('End every other session? Everyone else, including your other browsers, has to log in again.')
+                        : t('End every session, including this one? Everyone, you included, has to log in again.')
                     if (!confirm(question)) return
                     adminSessionsError.value = ''
                     adminSessionsMessage.value = ''
@@ -14336,7 +14350,7 @@
                         })
                         if (!res.ok) {
                             const err = await res.json().catch(() => ({}))
-                            adminSessionsError.value = err.detail || 'Failed to end sessions'
+                            adminSessionsError.value = err.detail || t('Failed to end sessions')
                             return
                         }
                         const data = await res.json()
@@ -14344,8 +14358,8 @@
                             await performLogout()
                             return
                         }
-                        adminSessionsMessage.value = `Ended ${data.ended} session(s).`
-                    } catch (e) { adminSessionsError.value = 'Network error' }
+                        adminSessionsMessage.value = plural(data.ended, 'Ended {count} session.', 'Ended {count} sessions.')
+                    } catch (e) { adminSessionsError.value = t('Network error') }
                 }
 
                 // ---- App Back / browser history ---------------------------------

@@ -1591,7 +1591,7 @@ class TelegramBackup(BackupMediaMixin, BackupExtractionMixin):
         if corrected:
             logger.warning(
                 f"Capture filters: auto-corrected {corrected} id entr{'y' if corrected == 1 else 'ies'} "
-                "to the marked (channel/supergroup) format"
+                "to the form the archive stores"
             )
         if unresolved:
             logger.info(

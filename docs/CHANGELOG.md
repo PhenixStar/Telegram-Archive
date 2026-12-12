@@ -4,6 +4,29 @@ All notable changes to this project are documented here.
 
 For upgrade instructions, see [Upgrading](#upgrading) at the bottom.
 
+## [8.4.0] - 2026-12-12
+
+Ported from upstream 9.14.0 to 9.14.2. No database migration.
+
+### Added
+- About 45 more viewer strings follow the chosen language: sign-in and admin
+  errors, the end-sessions confirmation, edit-history labels ("Earlier photo",
+  "Before the last edit"), reactions taken back, the giveaway winner count and
+  the spoiler's screen-reader name. Spanish and Chinese dictionaries are
+  upstream's reviewed 9.14.2 files (814 entries). Screens the fork words
+  differently from upstream stay in English.
+
+### Fixed
+- A chat id in an include, exclude or skip list written with the wrong prefix
+  is now matched to the archived chat when only one chat fits: a user id
+  written with `-` or `-100`, a channel written with `-`, or a group missing
+  its `-`. Before, only a channel id missing `-100` was corrected. Two archived
+  chats sharing the same bare id are left alone.
+
+### Not ported
+- The whitelist dialog-scan changes: the fork has no dialog-scan fallback to
+  fix. The "Tools & discounts" page and the demo archive changes.
+
 ## [8.3.3] - 2026-12-08
 
 ### Changed
